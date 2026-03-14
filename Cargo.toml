@@ -1,10 +1,10 @@
 [package]
-name = "revuno"
+name = "reviewer"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Fast interactive Git history navigator"
-repository = "https://github.com/your-org/revuno"
+repository = "https://github.com/your-org/reviewer"
 
 [dependencies]
 anyhow = "1"

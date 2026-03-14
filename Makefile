@@ -17,10 +17,10 @@ ARGS ?= --repo .
 help: ## Show available commands
 	@awk 'BEGIN {FS = ":.*## "; printf "\nAvailable targets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-run: ## Run revuno in debug mode (override ARGS='...')
+run: ## Run reviewer in debug mode (override ARGS='...')
 	$(RUSTC_ENV) $(CARGO) run -- $(ARGS)
 
-run-release: ## Run revuno in release mode (override ARGS='...')
+run-release: ## Run reviewer in release mode (override ARGS='...')
 	$(RUSTC_ENV) $(CARGO) run --release -- $(ARGS)
 
 build: ## Build debug binary

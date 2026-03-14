@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for improving revuno.
+Thanks for improving reviewer.
 
 ## Local checks
 

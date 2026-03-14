@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Project overview
 
-- Project: `revuno`
+- Project: `reviewer`
 - Language: Rust
 - Type: terminal UI app for Git commit exploration and diff review
 - Entry point: `src/main.rs`
@@ -90,7 +90,7 @@ When fixing bugs, use the issue template structure from `.github/ISSUE_TEMPLATE/
 - What happened
 - Steps to reproduce
 - Expected behavior
-- Environment (OS, terminal, revuno version)
+- Environment (OS, terminal, reviewer version)
 
 ## Non-goals for routine changes
 

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
 use self::syntax::highlight_code_spans;
-use crate::app::{App, DiffMode, InputMode};
+use crate::app::{App, DiffMode, InputMode, Page};
 use crate::input::HELP_LINES;
 use crate::model::{CommitDetails, PatchLine};
 
@@ -28,24 +28,76 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         frame.area(),
     );
 
-    if app.expanded {
-        render_expanded(frame, app);
-    } else {
-        render_default(frame, app);
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+
+    render_page_tabs(frame, app, root[0]);
+
+    match app.current_page() {
+        Page::History => {
+            if app.expanded {
+                render_expanded(frame, app, root[1]);
+            } else {
+                render_default(frame, app, root[1]);
+            }
+        }
+        Page::Review => render_placeholder_page(
+            frame,
+            root[1],
+            "Review",
+            "Pre-push checks and risk signals will live here.",
+            &[
+                "Pending: changed-files risk summary",
+                "Pending: unreviewed diff hotspots",
+                "Pending: test impact summary",
+            ],
+        ),
+        Page::Contributors => render_placeholder_page(
+            frame,
+            root[1],
+            "Contributors",
+            "Contribution trends and per-author analytics will live here.",
+            &[
+                "Pending: commits-over-time chart",
+                "Pending: top contributor cards",
+                "Pending: per-author churn breakdown",
+            ],
+        ),
+        Page::Health => render_placeholder_page(
+            frame,
+            root[1],
+            "Health",
+            "Project health indicators and engineering metrics will live here.",
+            &[
+                "Pending: bus-factor estimate",
+                "Pending: churn hotspots",
+                "Pending: velocity and review-load trends",
+            ],
+        ),
     }
 
-    render_footer(frame, app);
+    render_footer(frame, app, root[2]);
+
+    if app.input_mode == InputMode::BranchSelect {
+        render_branch_picker(frame, app);
+    }
 
     if app.show_help {
         render_help(frame, app);
     }
 }
 
-fn render_default(frame: &mut Frame<'_>, app: &App) {
+fn render_default(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let root = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-        .split(frame.area());
+        .split(area);
 
     let left = Layout::default()
         .direction(Direction::Vertical)
@@ -69,11 +121,11 @@ fn render_default(frame: &mut Frame<'_>, app: &App) {
     render_files(frame, app, right[1]);
 }
 
-fn render_expanded(frame: &mut Frame<'_>, app: &App) {
+fn render_expanded(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(7), Constraint::Min(10)])
-        .split(frame.area());
+        .split(area);
 
     render_details(frame, app, chunks[0]);
     render_files(frame, app, chunks[1]);
@@ -169,7 +221,7 @@ fn render_search(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     let line = Line::from(vec![
         Span::styled(
-            " Search ",
+            " (s)earch ",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(query, Style::default().fg(TEXT)),
@@ -368,15 +420,123 @@ fn render_files(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(widget, chunks[1]);
 }
 
-fn render_footer(frame: &mut Frame<'_>, app: &App) {
+fn render_page_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let pages = [
+        Page::Review,
+        Page::History,
+        Page::Contributors,
+        Page::Health,
+    ];
+    let mut spans = vec![Span::styled(" ", Style::default().bg(PANEL_BG))];
+
+    for page in pages {
+        let is_active = app.current_page() == page;
+        spans.push(Span::styled(
+            format!(
+                "{} {} ",
+                match page {
+                    Page::Review => "1",
+                    Page::History => "2",
+                    Page::Contributors => "3",
+                    Page::Health => "4",
+                },
+                page.label()
+            ),
+            if is_active {
+                Style::default()
+                    .fg(Color::Rgb(8, 30, 38))
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED).bg(PANEL_BG)
+            },
+        ));
+        spans.push(Span::styled("  ", Style::default().bg(PANEL_BG)));
+    }
+    spans.push(Span::styled(
+        "[ prev   ] next  (use 1-4 too)",
+        Style::default().fg(MUTED).bg(PANEL_BG),
+    ));
+
+    let tabs = Paragraph::new(Line::from(spans)).style(Style::default().bg(PANEL_BG));
+    frame.render_widget(tabs, area);
+}
+
+fn render_placeholder_page(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    summary: &str,
+    bullets: &[&str],
+) {
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {title} "),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(summary.to_string(), Style::default().fg(TEXT)),
+        ]),
+        Line::from(""),
+    ];
+
+    for bullet in bullets {
+        lines.push(Line::from(vec![
+            Span::styled("• ", Style::default().fg(ACCENT)),
+            Span::styled((*bullet).to_string(), Style::default().fg(TEXT)),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Tip  ", Style::default().fg(MUTED)),
+        Span::styled(
+            "Press 2 to jump to History and continue commit review.",
+            Style::default().fg(TEXT),
+        ),
+    ]));
+
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(format!(" {title} "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .style(Style::default().fg(TEXT))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(widget, area);
+}
+
+fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mode = match app.input_mode {
         InputMode::Normal => "NORMAL",
         InputMode::Filter => "FILTER",
+        InputMode::BranchSelect => "BRANCH",
     };
 
     let base = match app.input_mode {
-        InputMode::Normal => format!("[{mode}] / search | f filters | ? help | q quit"),
+        InputMode::Normal => match app.current_page() {
+            Page::History => format!(
+                "[{mode}] [{}] (b)ranch | (s)earch | (c)opy | f filters | ? help | q quit",
+                app.current_branch_label()
+            ),
+            _ => format!(
+                "[{mode}] 1 review | 2 history | 3 contributors | 4 health | ? help | q quit"
+            ),
+        },
         InputMode::Filter => format!("[{mode}] type filters | Enter apply | Esc close | ? help"),
+        InputMode::BranchSelect => {
+            format!(
+                "[{mode}] type to filter | Enter switch | j/k move | r remotes:{} | Esc close",
+                if app.branch_include_remote() {
+                    "on"
+                } else {
+                    "off"
+                }
+            )
+        }
     };
 
     let text = if let Some(msg) = app.status_message.as_deref() {
@@ -385,29 +545,114 @@ fn render_footer(frame: &mut Frame<'_>, app: &App) {
         base
     };
 
-    let area = Rect {
-        x: 0,
-        y: frame.area().height.saturating_sub(1),
-        width: frame.area().width,
-        height: 1,
-    };
-
     let footer = Paragraph::new(truncate_text(&text, area.width as usize))
         .style(Style::default().fg(FOOTER_TEXT).bg(FOOTER_BG));
 
     frame.render_widget(footer, area);
 }
 
+fn render_branch_picker(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(60, 70, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Current  ", Style::default().fg(MUTED)),
+            Span::styled(
+                app.current_branch_label().to_string(),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Filter   ", Style::default().fg(MUTED)),
+            Span::styled(
+                if app.branch_input().is_empty() {
+                    "type branch name...".to_string()
+                } else {
+                    app.branch_input().to_string()
+                },
+                Style::default().fg(TEXT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Remotes  ", Style::default().fg(MUTED)),
+            Span::styled(
+                if app.branch_include_remote() {
+                    "on (press r to hide)".to_string()
+                } else {
+                    "off (press r to show)".to_string()
+                },
+                Style::default().fg(TEXT),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    let items = app.branch_candidates();
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No matching branches",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        let max_rows = area.height.saturating_sub(7) as usize;
+        let selected = app.branch_selected();
+        let start = selected.saturating_sub(max_rows / 2);
+        let end = (start + max_rows).min(items.len());
+        for (idx, name) in items.iter().enumerate().take(end).skip(start) {
+            let is_selected = idx == selected;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if is_selected { "▸ " } else { "  " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(
+                    if name.is_remote {
+                        format!("{}  [remote]", name.name)
+                    } else {
+                        name.name.clone()
+                    },
+                    if is_selected {
+                        Style::default()
+                            .fg(TEXT)
+                            .bg(SELECT_BG)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(TEXT)
+                    },
+                ),
+            ]));
+        }
+    }
+
+    let picker = Paragraph::new(lines)
+        .alignment(Alignment::Left)
+        .block(
+            Block::default()
+                .title(" Switch Branch ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .style(Style::default().fg(TEXT))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(picker, area);
+}
+
 fn render_help(frame: &mut Frame<'_>, app: &App) {
     let area = centered_rect(68, 65, frame.area());
     frame.render_widget(Clear, area);
 
-    let mut lines = vec![Line::from("revuno keybindings"), Line::from("")];
+    let mut lines = vec![Line::from("reviewer keybindings"), Line::from("")];
     lines.extend(HELP_LINES.iter().map(|line| Line::from(*line)));
     lines.push(Line::from(""));
     lines.push(Line::from("Filter input example:"));
     lines.push(Line::from("author=alice since=30d path=src query=fix"));
     lines.push(Line::from(""));
+    lines.push(Line::from(format!(
+        "Current branch: {}",
+        app.current_branch_label()
+    )));
     lines.push(Line::from(format!("Current repo: {}", app.repo_display)));
 
     let help = Paragraph::new(lines)

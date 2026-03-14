@@ -1,8 +1,8 @@
-# revuno
+# reviewer
 
 Explore project history with the speed of light.
 
-`revuno` is a fast, keyboard-first terminal app for commit review and history navigation.
+`reviewer` is a fast, keyboard-first terminal app for commit review and history navigation.
 
 ## What it does
 
@@ -22,7 +22,7 @@ Build and run:
 
 ```bash
 cargo build --release
-./target/release/revuno --repo .
+./target/release/reviewer --repo .
 ```
 
 Or with `make`:
@@ -35,27 +35,31 @@ make build-release
 
 ## Keybindings
 
+- `1`/`2`/`3`/`4`: switch `Review` / `History` / `Contributors` / `Health` page
+- `[` / `]`: previous/next page
 - `j` / `Down`: move selection down (`expanded`: scroll diff)
 - `k` / `Up`: move selection up (`expanded`: scroll diff)
 - Type to fuzzy-search (`message`, `hash`, `author`)
+- `b`: open branch switcher
+- `r`: in branch switcher, toggle remote branches
 - `f`: open filter bar (`author`, `since`, `until`, `path`, `query`)
 - `Enter` / `Tab`: expand or collapse commit view
 - `m`: toggle diff mode (`unified` / `raw`)
 - `PgUp` / `PgDn`: scroll diff pane
 - `Ctrl+u` / `Ctrl+d`: scroll diff pane up/down
-- `y`: copy commit hash
+- `c` / `y`: copy commit hash
 - `?`: help
 - `q`: quit
 
 ## CLI
 
 ```bash
-revuno
-revuno --repo /path/to/repo
-revuno --branch main
-revuno --since 30d
-revuno --author alice
-revuno --path src
+reviewer
+reviewer --repo /path/to/repo
+reviewer --branch main
+reviewer --since 30d
+reviewer --author alice
+reviewer --path src
 ```
 
 ## Contributing

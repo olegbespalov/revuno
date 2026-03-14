@@ -2,13 +2,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use git2::{BranchType, DiffFormat, Oid, Repository, Sort};
+use git2::{BranchType, DiffFormat, Oid, Repository, Sort, build::CheckoutBuilder};
 
 use crate::model::{ChangedFile, CommitDetails, CommitItem, PatchFile, PatchLine};
 
 pub struct GitRepo {
     repo: Repository,
     pub workdir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct BranchEntry {
+    pub name: String,
+    pub is_remote: bool,
 }
 
 impl GitRepo {
@@ -68,6 +74,109 @@ impl GitRepo {
         }
 
         Ok(out)
+    }
+
+    pub fn current_branch(&self) -> Result<Option<String>> {
+        let head = self.repo.head().context("Failed to read HEAD")?;
+        if !head.is_branch() {
+            return Ok(None);
+        }
+        Ok(head.shorthand().map(|s| s.to_string()))
+    }
+
+    pub fn list_branches(&self, include_remote: bool) -> Result<Vec<BranchEntry>> {
+        let mut out = Vec::new();
+        let locals = self
+            .repo
+            .branches(Some(BranchType::Local))
+            .context("Failed to list local branches")?;
+
+        for branch in locals {
+            let (branch, _) = branch?;
+            if let Some(name) = branch.name().context("Invalid branch name")? {
+                out.push(BranchEntry {
+                    name: name.to_string(),
+                    is_remote: false,
+                });
+            }
+        }
+
+        if include_remote {
+            let remotes = self
+                .repo
+                .branches(Some(BranchType::Remote))
+                .context("Failed to list remote branches")?;
+            for branch in remotes {
+                let (branch, _) = branch?;
+                if let Some(name) = branch.name().context("Invalid remote branch name")? {
+                    if name.ends_with("/HEAD") {
+                        continue;
+                    }
+                    out.push(BranchEntry {
+                        name: name.to_string(),
+                        is_remote: true,
+                    });
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.is_remote
+                .cmp(&b.is_remote)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    pub fn checkout_branch(&self, branch_name: &str) -> Result<()> {
+        let reference = format!("refs/heads/{branch_name}");
+        self.repo
+            .find_branch(branch_name, BranchType::Local)
+            .with_context(|| format!("Branch not found: {branch_name}"))?;
+        self.repo
+            .set_head(&reference)
+            .with_context(|| format!("Failed to set HEAD to {branch_name}"))?;
+
+        let mut checkout = CheckoutBuilder::new();
+        checkout.safe();
+        self.repo
+            .checkout_head(Some(&mut checkout))
+            .with_context(|| format!("Failed to checkout branch {branch_name}"))?;
+        Ok(())
+    }
+
+    pub fn checkout_remote_branch(&self, remote_name: &str) -> Result<String> {
+        let remote = self
+            .repo
+            .find_branch(remote_name, BranchType::Remote)
+            .with_context(|| format!("Remote branch not found: {remote_name}"))?;
+        let commit = remote
+            .get()
+            .peel_to_commit()
+            .with_context(|| format!("Remote branch has no commit target: {remote_name}"))?;
+
+        let local_name = remote_name
+            .split_once('/')
+            .map(|(_, tail)| tail)
+            .unwrap_or(remote_name)
+            .to_string();
+
+        if self
+            .repo
+            .find_branch(&local_name, BranchType::Local)
+            .is_err()
+        {
+            let mut local = self
+                .repo
+                .branch(&local_name, &commit, false)
+                .with_context(|| format!("Failed to create local branch {local_name}"))?;
+            local
+                .set_upstream(Some(remote_name))
+                .with_context(|| format!("Failed to track upstream {remote_name}"))?;
+        }
+
+        self.checkout_branch(&local_name)?;
+        Ok(local_name)
     }
 
     pub fn load_commit_details(&self, hash: &str) -> Result<CommitDetails> {

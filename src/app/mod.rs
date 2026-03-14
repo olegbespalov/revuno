@@ -13,7 +13,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::actions;
-use crate::git::GitRepo;
+use crate::git::{BranchEntry, GitRepo};
 use crate::model::{CommitFilter, CommitItem, filter_to_input, matches_filter, parse_filter_input};
 use crate::ui;
 
@@ -32,12 +32,66 @@ pub struct BootstrapOptions {
 pub enum InputMode {
     Normal,
     Filter,
+    BranchSelect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
     Unified,
     Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Review,
+    History,
+    Contributors,
+    Health,
+}
+
+impl Page {
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Review => "Review",
+            Page::History => "History",
+            Page::Contributors => "Contributors",
+            Page::Health => "Health",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Page::Review => Page::History,
+            Page::History => Page::Contributors,
+            Page::Contributors => Page::Health,
+            Page::Health => Page::Review,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Page::Review => Page::Health,
+            Page::History => Page::Review,
+            Page::Contributors => Page::History,
+            Page::Health => Page::Contributors,
+        }
+    }
+
+    fn from_digit(c: char) -> Option<Self> {
+        match c {
+            '1' => Some(Page::Review),
+            '2' => Some(Page::History),
+            '3' => Some(Page::Contributors),
+            '4' => Some(Page::Health),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BranchCandidate {
+    pub name: String,
+    pub is_remote: bool,
 }
 
 pub struct App {
@@ -51,6 +105,7 @@ pub struct App {
     pub selected: usize,
     pub expanded: bool,
     pub show_help: bool,
+    current_page: Page,
     pub input_mode: InputMode,
     pub status_message: Option<String>,
     pub diff_scroll: usize,
@@ -59,12 +114,22 @@ pub struct App {
 
     filter: CommitFilter,
     filter_input: String,
+    branch_input: String,
+    branch_include_remote: bool,
+    branch_all: Vec<BranchCandidate>,
+    branch_matches: Vec<BranchCandidate>,
+    branch_selected: usize,
 }
 
 impl App {
     pub fn bootstrap(opts: BootstrapOptions) -> Result<Self> {
         let repo = GitRepo::open(opts.repo.as_deref())?;
-        let mut commits = repo.load_commits(opts.branch.as_deref(), 0, INITIAL_HISTORY_WINDOW)?;
+        let branch = if let Some(branch) = opts.branch {
+            Some(branch)
+        } else {
+            repo.current_branch()?
+        };
+        let mut commits = repo.load_commits(branch.as_deref(), 0, INITIAL_HISTORY_WINDOW)?;
         let has_more_commits = commits.len() == INITIAL_HISTORY_WINDOW;
         let next_skip = commits.len();
         commits.shrink_to_fit();
@@ -72,7 +137,7 @@ impl App {
         let mut app = Self {
             repo_display: repo.workdir.display().to_string(),
             repo,
-            branch: opts.branch,
+            branch,
             next_skip,
             has_more_commits,
             commits,
@@ -80,6 +145,7 @@ impl App {
             selected: 0,
             expanded: false,
             show_help: false,
+            current_page: Page::History,
             input_mode: InputMode::Normal,
             status_message: None,
             diff_scroll: 0,
@@ -87,6 +153,11 @@ impl App {
             search_input: opts.filter.query.clone().unwrap_or_default(),
             filter_input: filter_to_input(&opts.filter),
             filter: opts.filter,
+            branch_input: String::new(),
+            branch_include_remote: false,
+            branch_all: Vec::new(),
+            branch_matches: Vec::new(),
+            branch_selected: 0,
         };
         app.refresh_filtered();
         app.ensure_selected_details_loaded();
@@ -143,7 +214,7 @@ impl App {
     }
 
     pub fn commit_list_title(&self) -> String {
-        " Commits ".to_string()
+        format!(" Commits [{}] ", self.current_branch_label())
     }
 
     pub fn commit_counts_label(&self) -> String {
@@ -167,7 +238,34 @@ impl App {
         let approx_prefix = if self.has_more_commits { "~" } else { "" };
         let total = format!("{}{approx_prefix}", self.commits.len());
 
-        format!("commits {total} | authors {author_count} | age {age}")
+        format!(
+            "branch {} | commits {total} | authors {author_count} | age {age}",
+            self.current_branch_label()
+        )
+    }
+
+    pub fn current_branch_label(&self) -> &str {
+        self.branch.as_deref().unwrap_or("HEAD")
+    }
+
+    pub fn current_page(&self) -> Page {
+        self.current_page
+    }
+
+    pub fn branch_input(&self) -> &str {
+        &self.branch_input
+    }
+
+    pub fn branch_candidates(&self) -> &[BranchCandidate] {
+        &self.branch_matches
+    }
+
+    pub fn branch_selected(&self) -> usize {
+        self.branch_selected
+    }
+
+    pub fn branch_include_remote(&self) -> bool {
+        self.branch_include_remote
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
@@ -178,10 +276,24 @@ impl App {
                 self.handle_filter(key);
                 Ok(false)
             }
+            InputMode::BranchSelect => self.handle_branch_select(key),
         }
     }
 
     fn handle_normal(&mut self, key: KeyEvent) -> Result<bool> {
+        if self.try_switch_page(key) {
+            return Ok(false);
+        }
+
+        if self.current_page != Page::History {
+            match key.code {
+                KeyCode::Char('q') => return Ok(true),
+                KeyCode::Char('?') => self.show_help = !self.show_help,
+                _ => {}
+            }
+            return Ok(false);
+        }
+
         match key.code {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -226,6 +338,11 @@ impl App {
                 self.input_mode = InputMode::Filter;
                 self.filter_input = filter_to_input(&self.filter);
             }
+            KeyCode::Char('b') => {
+                if let Err(err) = self.open_branch_picker() {
+                    self.status_message = Some(format!("Branch list failed: {err}"));
+                }
+            }
             KeyCode::Char('m') => {
                 self.diff_mode = match self.diff_mode {
                     DiffMode::Unified => DiffMode::Raw,
@@ -250,6 +367,16 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('c') => {
+                if let Some(commit) = self.selected_commit() {
+                    match actions::copy_to_clipboard(&commit.hash) {
+                        Ok(()) => {
+                            self.status_message = Some(format!("Copied {}", commit.short_hash))
+                        }
+                        Err(err) => self.status_message = Some(format!("Copy failed: {err}")),
+                    }
+                }
+            }
             KeyCode::Char(c)
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
@@ -259,6 +386,33 @@ impl App {
             _ => {}
         }
         Ok(false)
+    }
+
+    fn try_switch_page(&mut self, key: KeyEvent) -> bool {
+        let target = match key.code {
+            KeyCode::Char(']') => self.current_page.next(),
+            KeyCode::Char('[') => self.current_page.prev(),
+            KeyCode::Char(c) => {
+                if let Some(page) = Page::from_digit(c) {
+                    page
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        };
+        self.switch_page(target);
+        true
+    }
+
+    fn switch_page(&mut self, page: Page) {
+        if self.current_page == page {
+            return;
+        }
+        self.current_page = page;
+        self.input_mode = InputMode::Normal;
+        self.show_help = false;
+        self.status_message = Some(format!("Page: {}", page.label()));
     }
 
     fn handle_filter(&mut self, key: KeyEvent) {
@@ -283,6 +437,66 @@ impl App {
         }
 
         self.status_message = Some(format!("filter: {}", self.filter_input));
+    }
+
+    fn handle_branch_select(&mut self, key: KeyEvent) -> Result<bool> {
+        let mut show_filter_status = false;
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+                self.branch_input.clear();
+                self.branch_matches.clear();
+                self.branch_selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Err(err) = self.switch_to_selected_branch() {
+                    self.status_message = Some(format!("Branch switch failed: {err}"));
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.branch_matches.is_empty() {
+                    return Ok(false);
+                }
+                self.branch_selected =
+                    (self.branch_selected + 1).min(self.branch_matches.len() - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.branch_selected = self.branch_selected.saturating_sub(1);
+            }
+            KeyCode::Backspace => {
+                self.branch_input.pop();
+                self.refresh_branch_matches();
+                show_filter_status = true;
+            }
+            KeyCode::Char('r') => {
+                self.branch_include_remote = !self.branch_include_remote;
+                if let Err(err) = self.reload_branch_catalog() {
+                    self.status_message = Some(format!("Branch list failed: {err}"));
+                } else {
+                    self.refresh_branch_matches();
+                    self.status_message = Some(format!(
+                        "Remote branches: {}",
+                        if self.branch_include_remote {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    ));
+                }
+            }
+            KeyCode::Char(c)
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                self.branch_input.push(c);
+                self.refresh_branch_matches();
+                show_filter_status = true;
+            }
+            _ => {}
+        }
+        if show_filter_status {
+            self.status_message = Some(format!("branch filter: {}", self.branch_input));
+        }
+        Ok(false)
     }
 
     fn refresh_filtered(&mut self) {
@@ -425,6 +639,117 @@ impl App {
         Ok(())
     }
 
+    fn open_branch_picker(&mut self) -> Result<()> {
+        self.reload_branch_catalog()?;
+        if self.branch_all.is_empty() {
+            self.status_message = Some("No branches found".to_string());
+            return Ok(());
+        }
+        self.branch_input.clear();
+        self.refresh_branch_matches();
+        self.branch_selected = 0;
+        self.show_help = false;
+        self.input_mode = InputMode::BranchSelect;
+        Ok(())
+    }
+
+    fn refresh_branch_matches(&mut self) {
+        let query = self.branch_input.trim();
+        if query.is_empty() {
+            self.branch_matches = self.branch_all.clone();
+            if let Some(current) = self.branch.as_deref()
+                && let Some(idx) = self
+                    .branch_matches
+                    .iter()
+                    .position(|item| !item.is_remote && item.name == current)
+            {
+                let current = self.branch_matches.remove(idx);
+                self.branch_matches.insert(0, current);
+            }
+        } else {
+            let mut ranked = self
+                .branch_all
+                .iter()
+                .filter_map(|name| {
+                    branch_match_score(&name.name, query).map(|score| (score, name.clone()))
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            self.branch_matches = ranked.into_iter().map(|(_, item)| item).collect();
+        }
+
+        if self.branch_matches.is_empty() {
+            self.branch_selected = 0;
+        } else if self.branch_selected >= self.branch_matches.len() {
+            self.branch_selected = self.branch_matches.len() - 1;
+        }
+    }
+
+    fn switch_to_selected_branch(&mut self) -> Result<()> {
+        let Some(branch) = self.branch_matches.get(self.branch_selected).cloned() else {
+            self.status_message = Some("No matching branch".to_string());
+            return Ok(());
+        };
+
+        if !branch.is_remote && self.branch.as_deref() == Some(branch.name.as_str()) {
+            self.input_mode = InputMode::Normal;
+            self.branch_input.clear();
+            self.branch_matches.clear();
+            self.branch_selected = 0;
+            self.status_message = Some(format!("Already on {}", branch.name));
+            return Ok(());
+        }
+
+        let switched_to = if branch.is_remote {
+            self.repo.checkout_remote_branch(&branch.name)?
+        } else {
+            self.repo.checkout_branch(&branch.name)?;
+            branch.name.clone()
+        };
+        self.branch = Some(switched_to.clone());
+        self.input_mode = InputMode::Normal;
+        self.branch_input.clear();
+        self.branch_matches.clear();
+        self.branch_selected = 0;
+        self.reload_commits_for_current_branch()?;
+        if branch.is_remote {
+            self.status_message = Some(format!("Switched to {switched_to} (from {})", branch.name));
+        } else {
+            self.status_message = Some(format!("Switched to {switched_to}"));
+        }
+        Ok(())
+    }
+
+    fn reload_branch_catalog(&mut self) -> Result<()> {
+        self.branch_all = self
+            .repo
+            .list_branches(self.branch_include_remote)?
+            .into_iter()
+            .map(to_branch_candidate)
+            .collect();
+        Ok(())
+    }
+
+    fn reload_commits_for_current_branch(&mut self) -> Result<()> {
+        let mut commits =
+            self.repo
+                .load_commits(self.branch.as_deref(), 0, INITIAL_HISTORY_WINDOW)?;
+        self.has_more_commits = commits.len() == INITIAL_HISTORY_WINDOW;
+        self.next_skip = commits.len();
+        commits.shrink_to_fit();
+        self.commits = commits;
+        self.filtered_indices.clear();
+        self.selected = 0;
+        self.expanded = false;
+        self.diff_scroll = 0;
+        self.refresh_filtered();
+        self.ensure_selected_details_loaded();
+        if self.commits.is_empty() {
+            self.status_message = Some("No commits found in repository".to_string());
+        }
+        Ok(())
+    }
+
     fn apply_live_search(&mut self) {
         self.filter.query = if self.search_input.trim().is_empty() {
             None
@@ -512,4 +837,44 @@ fn human_duration(seconds: i64) -> String {
     }
 
     format!("{seconds}s")
+}
+
+fn branch_match_score(haystack: &str, needle: &str) -> Option<i64> {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return Some(0);
+    }
+
+    let mut score = 0_i64;
+    let mut consecutive_bonus = 0_i64;
+    let mut pos = 0_usize;
+    let chars = haystack.to_lowercase().chars().collect::<Vec<_>>();
+
+    for q in needle.chars() {
+        let mut found_at = None;
+        for (i, c) in chars.iter().enumerate().skip(pos) {
+            if *c == q {
+                found_at = Some(i);
+                break;
+            }
+        }
+        let i = found_at?;
+        if i == pos {
+            consecutive_bonus += 4;
+        } else {
+            consecutive_bonus = 0;
+        }
+        score += 10 + consecutive_bonus;
+        score -= i as i64;
+        pos = i + 1;
+    }
+
+    Some(score)
+}
+
+fn to_branch_candidate(entry: BranchEntry) -> BranchCandidate {
+    BranchCandidate {
+        name: entry.name,
+        is_remote: entry.is_remote,
+    }
 }

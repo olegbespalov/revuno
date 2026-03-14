@@ -11,7 +11,7 @@ use anyhow::Result;
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "revuno", version, about = "Explore Git history faster")]
+#[command(name = "reviewer", version, about = "Review code before you push")]
 struct Cli {
     #[arg(long)]
     repo: Option<PathBuf>,
