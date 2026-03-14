@@ -1,0 +1,783 @@
+mod syntax;
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+
+use self::syntax::highlight_code_spans;
+use crate::app::{App, DiffMode, InputMode};
+use crate::input::HELP_LINES;
+use crate::model::{CommitDetails, PatchLine};
+
+const BG: Color = Color::Rgb(6, 34, 42);
+const PANEL_BG: Color = Color::Rgb(10, 48, 58);
+const BORDER: Color = Color::Rgb(93, 153, 171);
+const ACCENT: Color = Color::Rgb(255, 205, 109);
+const MUTED: Color = Color::Rgb(148, 181, 190);
+const HASH: Color = Color::Rgb(106, 214, 222);
+const TEXT: Color = Color::Rgb(224, 236, 240);
+const SELECT_BG: Color = Color::Rgb(34, 76, 92);
+
+pub fn render(frame: &mut Frame<'_>, app: &App) {
+    frame.render_widget(
+        Paragraph::new(" ").style(Style::default().bg(BG)),
+        frame.area(),
+    );
+
+    if app.expanded {
+        render_expanded(frame, app);
+    } else {
+        render_default(frame, app);
+    }
+
+    render_footer(frame, app);
+
+    if app.show_help {
+        render_help(frame, app);
+    }
+}
+
+fn render_default(frame: &mut Frame<'_>, app: &App) {
+    let root = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(frame.area());
+
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(5)])
+        .split(root[0]);
+
+    render_stats(frame, app, left[0]);
+    render_commit_list(frame, app, left[1]);
+
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+        .split(root[1]);
+
+    render_details(frame, app, right[0]);
+    render_files(frame, app, right[1]);
+}
+
+fn render_expanded(frame: &mut Frame<'_>, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(10)])
+        .split(frame.area());
+
+    render_details(frame, app, chunks[0]);
+    render_files(frame, app, chunks[1]);
+}
+
+fn render_commit_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let summary_width = area.width.saturating_sub(42) as usize;
+    let rows = app
+        .filtered_indices
+        .iter()
+        .map(|idx| {
+            let c = &app.commits[*idx];
+            let summary = truncate_text(&c.summary, summary_width.max(12));
+            let author = truncate_text(&c.author, 16);
+            Row::new(vec![
+                Cell::from(Span::styled(
+                    c.short_hash.clone(),
+                    Style::default().fg(HASH),
+                )),
+                Cell::from(Span::styled(summary, Style::default().fg(TEXT))),
+                Cell::from(Span::styled(author, Style::default().fg(ACCENT))),
+                Cell::from(Span::styled(
+                    c.relative_date.clone(),
+                    Style::default().fg(MUTED),
+                )),
+            ])
+        })
+        .collect::<Vec<_>>();
+
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len().saturating_sub(1))));
+    }
+
+    let header = Row::new(vec!["HASH", "SUMMARY", "AUTHOR", "AGE"]).style(
+        Style::default()
+            .fg(Color::Rgb(194, 223, 232))
+            .bg(Color::Rgb(16, 59, 70))
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(10),
+            Constraint::Min(20),
+            Constraint::Length(18),
+            Constraint::Length(8),
+        ],
+    )
+    .header(header)
+    .column_spacing(1)
+    .block(
+        Block::default()
+            .title(app.commit_list_title())
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(PANEL_BG)),
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(SELECT_BG)
+            .fg(TEXT)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸ ");
+
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_stats(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let text = Line::from(vec![
+        Span::styled(
+            " Stats ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(app.project_stats_line(), Style::default().fg(TEXT)),
+    ]);
+    let widget = Paragraph::new(text).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(PANEL_BG)),
+    );
+    frame.render_widget(widget, area);
+}
+
+fn render_details(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let lines = if let Some(commit) = app.selected_commit() {
+        let full_dt = full_datetime_label(commit.timestamp);
+        let change_stats = match &commit.details {
+            Some(details) => format!(
+                "{} files | +{} -{}",
+                details.patch_files.len().max(details.files.len()),
+                details.insertions,
+                details.deletions
+            ),
+            None if commit.details_error.is_some() => "changes unavailable".to_string(),
+            None => "changes loading...".to_string(),
+        };
+
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    " ",
+                    Style::default()
+                        .bg(Color::Rgb(17, 73, 88))
+                        .fg(Color::Rgb(17, 73, 88)),
+                ),
+                Span::styled(
+                    format!(" {} ", commit.summary),
+                    Style::default()
+                        .fg(Color::Rgb(230, 245, 250))
+                        .bg(Color::Rgb(17, 73, 88))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " ",
+                    Style::default()
+                        .bg(Color::Rgb(17, 73, 88))
+                        .fg(Color::Rgb(17, 73, 88)),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", commit.short_hash),
+                    Style::default()
+                        .fg(Color::Rgb(8, 30, 38))
+                        .bg(HASH)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!(" {} ", commit.author),
+                    Style::default()
+                        .fg(Color::Rgb(31, 21, 0))
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!(" {} ", commit.relative_date),
+                    Style::default().fg(Color::Rgb(20, 30, 35)).bg(MUTED),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    if commit.refs.is_empty() {
+                        " refs:- ".to_string()
+                    } else {
+                        format!(" refs:{} ", commit.refs.join(","))
+                    },
+                    Style::default()
+                        .fg(Color::Rgb(15, 36, 43))
+                        .bg(Color::Rgb(110, 172, 192)),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Date  ", Style::default().fg(MUTED)),
+                Span::styled(full_dt, Style::default().fg(TEXT)),
+            ]),
+            Line::from(vec![
+                Span::styled("Diff  ", Style::default().fg(MUTED)),
+                Span::styled(change_stats, Style::default().fg(TEXT)),
+            ]),
+            Line::from(vec![Span::styled(
+                "Body  ",
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            )]),
+        ];
+
+        if commit.body.is_empty() {
+            lines.push(Line::from("(no commit body)"));
+        } else {
+            for line in commit.body.lines().take(3) {
+                lines.push(Line::from(line.to_string()));
+            }
+        }
+
+        lines
+    } else {
+        vec![Line::from("No commit selected")]
+    };
+
+    let details = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" Commit Details ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .style(Style::default().fg(TEXT))
+        .wrap(Wrap { trim: true });
+
+    frame.render_widget(details, area);
+}
+
+fn render_files(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let mut highlight_budget = if app.expanded { 1200 } else { 260 };
+
+    let (mode_label, rendered) = if let Some(commit) = app.selected_commit() {
+        if let Some(details) = &commit.details {
+            let mode = match app.diff_mode {
+                DiffMode::Unified => "unified",
+                DiffMode::Raw => "raw",
+            };
+            let rendered = match app.diff_mode {
+                DiffMode::Unified => build_unified_file_sections(details, &mut highlight_budget),
+                DiffMode::Raw => build_raw_file_sections(details, &mut highlight_budget),
+            };
+            (mode.to_string(), rendered)
+        } else if let Some(err) = &commit.details_error {
+            (
+                "unified".to_string(),
+                vec![
+                    RenderedLine::plain("Failed to load file changes for this commit"),
+                    RenderedLine::plain(""),
+                    RenderedLine::plain(err),
+                ],
+            )
+        } else {
+            (
+                "unified".to_string(),
+                vec![RenderedLine::plain("Loading commit file changes...")],
+            )
+        }
+    } else {
+        (
+            "unified".to_string(),
+            vec![RenderedLine::plain("No file data")],
+        )
+    };
+
+    let sticky = current_sticky_label(&rendered, app.diff_scroll);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    let sticky_widget = Paragraph::new(if let Some(s) = sticky {
+        Line::from(vec![
+            Span::styled(" ", Style::default().fg(ACCENT)),
+            Span::styled(s, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        ])
+    } else {
+        Line::from("")
+    })
+    .style(Style::default().bg(Color::Rgb(20, 63, 74)));
+    frame.render_widget(sticky_widget, chunks[0]);
+
+    let lines = rendered.into_iter().map(|r| r.line).collect::<Vec<_>>();
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(format!(" Diff ({mode_label}) [m] "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .style(Style::default().fg(TEXT))
+        .scroll((app.diff_scroll.min(u16::MAX as usize) as u16, 0))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, chunks[1]);
+}
+
+fn render_footer(frame: &mut Frame<'_>, app: &App) {
+    let mode = match app.input_mode {
+        InputMode::Normal => "NORMAL",
+        InputMode::Search => "SEARCH",
+        InputMode::Filter => "FILTER",
+    };
+
+    let mut text = format!(
+        "[{mode}] / search | f filters | m diff mode | PgUp/PgDn or Ctrl+u/d diff scroll | y copy hash | Enter/Tab expand | ? help | q quit"
+    );
+
+    if let Some(msg) = app.status_message.as_deref() {
+        text.push_str("  |  ");
+        text.push_str(msg);
+    }
+
+    let area = Rect {
+        x: 0,
+        y: frame.area().height.saturating_sub(1),
+        width: frame.area().width,
+        height: 1,
+    };
+
+    let footer = Paragraph::new(text).style(
+        Style::default()
+            .fg(Color::Rgb(5, 18, 24))
+            .bg(Color::Rgb(150, 197, 212)),
+    );
+
+    frame.render_widget(footer, area);
+}
+
+fn render_help(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(68, 65, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut lines = vec![Line::from("revuno keybindings"), Line::from("")];
+    lines.extend(HELP_LINES.iter().map(|line| Line::from(*line)));
+    lines.push(Line::from(""));
+    lines.push(Line::from("Filter input example:"));
+    lines.push(Line::from("author=alice since=30d path=src query=fix"));
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!("Current repo: {}", app.repo_display)));
+
+    let help = Paragraph::new(lines)
+        .alignment(Alignment::Left)
+        .block(
+            Block::default()
+                .title(" Help ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .style(Style::default().fg(TEXT))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(help, area);
+}
+
+fn truncate_text(input: &str, max: usize) -> String {
+    let count = input.chars().count();
+    if count <= max {
+        return input.to_string();
+    }
+    let keep = max.saturating_sub(3);
+    input.chars().take(keep).collect::<String>() + "..."
+}
+
+struct RenderedLine {
+    line: Line<'static>,
+    sticky_label: Option<String>,
+}
+
+impl RenderedLine {
+    fn plain(text: &str) -> Self {
+        Self {
+            line: Line::from(text.to_string()),
+            sticky_label: None,
+        }
+    }
+}
+
+fn build_unified_file_sections(
+    details: &CommitDetails,
+    highlight_budget: &mut usize,
+) -> Vec<RenderedLine> {
+    let mut out = vec![];
+
+    for file in &details.patch_files {
+        let sticky = format!("{} +{} -{}", file.path, file.additions, file.deletions);
+        out.push(RenderedLine {
+            line: Line::from(vec![
+                Span::styled(file.path.clone(), Style::default().fg(TEXT)),
+                Span::raw(" "),
+                Span::styled(
+                    format!("+{}", file.additions),
+                    Style::default().fg(Color::Rgb(147, 255, 173)),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("-{}", file.deletions),
+                    Style::default().fg(Color::Rgb(255, 156, 148)),
+                ),
+            ]),
+            sticky_label: Some(sticky.clone()),
+        });
+        out.push(RenderedLine::plain(""));
+        out.extend(build_pretty_patch_lines(
+            &file.path,
+            &sticky,
+            &file.lines,
+            highlight_budget,
+        ));
+        out.push(RenderedLine::plain(""));
+    }
+
+    if details.patch_truncated {
+        out.push(RenderedLine::plain(""));
+        out.push(RenderedLine {
+            line: Line::from(Span::styled(
+                "... patch output truncated ...",
+                Style::default().fg(MUTED),
+            )),
+            sticky_label: None,
+        });
+    }
+
+    out
+}
+
+fn build_raw_file_sections(
+    details: &CommitDetails,
+    highlight_budget: &mut usize,
+) -> Vec<RenderedLine> {
+    let mut out = vec![];
+
+    for file in &details.patch_files {
+        let sticky = format!("{} +{} -{}", file.path, file.additions, file.deletions);
+        out.push(RenderedLine {
+            line: Line::from(vec![
+                Span::styled(file.path.clone(), Style::default().fg(TEXT)),
+                Span::raw(" "),
+                Span::styled(
+                    format!("+{}", file.additions),
+                    Style::default().fg(Color::Rgb(147, 255, 173)),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("-{}", file.deletions),
+                    Style::default().fg(Color::Rgb(255, 156, 148)),
+                ),
+            ]),
+            sticky_label: Some(sticky.clone()),
+        });
+        out.push(RenderedLine::plain(""));
+        for line in &file.lines {
+            out.push(RenderedLine {
+                line: styled_patch_line(line, &file.path, highlight_budget),
+                sticky_label: Some(sticky.clone()),
+            });
+        }
+        out.push(RenderedLine::plain(""));
+    }
+
+    if details.patch_truncated {
+        out.push(RenderedLine::plain(""));
+        out.push(RenderedLine::plain("... patch output truncated ..."));
+    }
+    out
+}
+
+fn build_pretty_patch_lines(
+    file_path: &str,
+    sticky: &str,
+    lines: &[PatchLine],
+    highlight_budget: &mut usize,
+) -> Vec<RenderedLine> {
+    const CONTEXT_KEEP: usize = 3;
+    const CONTEXT_COLLAPSE_MIN: usize = 9;
+
+    let review_lines = lines
+        .iter()
+        .filter(|line| matches!(line.origin, ' ' | '+' | '-'))
+        .collect::<Vec<_>>();
+
+    let mut out = Vec::with_capacity(review_lines.len());
+    let mut i = 0usize;
+    while i < review_lines.len() {
+        let line = review_lines[i];
+        if line.origin == ' ' {
+            let start = i;
+            while i < review_lines.len() && review_lines[i].origin == ' ' {
+                i += 1;
+            }
+            let run_len = i - start;
+            if run_len >= CONTEXT_COLLAPSE_MIN {
+                for context in &review_lines[start..start + CONTEXT_KEEP] {
+                    out.push(RenderedLine {
+                        line: styled_patch_line(context, file_path, highlight_budget),
+                        sticky_label: Some(sticky.to_string()),
+                    });
+                }
+                let hidden = run_len - (CONTEXT_KEEP * 2);
+                out.push(RenderedLine {
+                    line: Line::from(Span::styled(
+                        format!("      | ...{hidden} lines..."),
+                        Style::default().fg(MUTED),
+                    )),
+                    sticky_label: Some(sticky.to_string()),
+                });
+                for context in &review_lines[i - CONTEXT_KEEP..i] {
+                    out.push(RenderedLine {
+                        line: styled_patch_line(context, file_path, highlight_budget),
+                        sticky_label: Some(sticky.to_string()),
+                    });
+                }
+                continue;
+            }
+            for context in &review_lines[start..i] {
+                out.push(RenderedLine {
+                    line: styled_patch_line(context, file_path, highlight_budget),
+                    sticky_label: Some(sticky.to_string()),
+                });
+            }
+            continue;
+        }
+
+        if line.origin == '-' && i + 1 < review_lines.len() && review_lines[i + 1].origin == '+' {
+            let (minus, plus) = styled_inline_pair(
+                review_lines[i],
+                review_lines[i + 1],
+                file_path,
+                highlight_budget,
+            );
+            out.push(RenderedLine {
+                line: minus,
+                sticky_label: Some(sticky.to_string()),
+            });
+            out.push(RenderedLine {
+                line: plus,
+                sticky_label: Some(sticky.to_string()),
+            });
+            i += 2;
+            continue;
+        }
+
+        out.push(RenderedLine {
+            line: styled_patch_line(line, file_path, highlight_budget),
+            sticky_label: Some(sticky.to_string()),
+        });
+        i += 1;
+    }
+
+    out
+}
+
+fn styled_patch_line(
+    line: &PatchLine,
+    file_path: &str,
+    highlight_budget: &mut usize,
+) -> Line<'static> {
+    let lineno = display_lineno(line);
+    let gutter = format!("{lineno:>5}");
+    let (gutter_style, code_style) = match line.origin {
+        '+' => (
+            Style::default()
+                .fg(Color::Rgb(178, 255, 192))
+                .bg(Color::Rgb(24, 74, 59)),
+            Style::default()
+                .fg(Color::Rgb(147, 255, 173))
+                .bg(Color::Rgb(24, 74, 59)),
+        ),
+        '-' => (
+            Style::default()
+                .fg(Color::Rgb(255, 196, 190))
+                .bg(Color::Rgb(78, 42, 47)),
+            Style::default()
+                .fg(Color::Rgb(255, 156, 148))
+                .bg(Color::Rgb(78, 42, 47)),
+        ),
+        _ => (Style::default().fg(MUTED), Style::default().fg(TEXT)),
+    };
+
+    let mut spans = vec![Span::styled(gutter, gutter_style), Span::raw(" | ")];
+    if consume_highlight_budget(highlight_budget) {
+        spans.extend(highlight_code_spans(
+            &line.text, file_path, code_style, false,
+        ));
+    } else {
+        spans.push(Span::styled(line.text.clone(), code_style));
+    }
+    Line::from(spans)
+}
+
+fn styled_inline_pair(
+    old: &PatchLine,
+    new: &PatchLine,
+    file_path: &str,
+    highlight_budget: &mut usize,
+) -> (Line<'static>, Line<'static>) {
+    let old_chars = old.text.chars().collect::<Vec<_>>();
+    let new_chars = new.text.chars().collect::<Vec<_>>();
+
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut old_suffix = old_chars.len();
+    let mut new_suffix = new_chars.len();
+    while old_suffix > prefix
+        && new_suffix > prefix
+        && old_chars[old_suffix - 1] == new_chars[new_suffix - 1]
+    {
+        old_suffix -= 1;
+        new_suffix -= 1;
+    }
+
+    let do_highlight = consume_highlight_budget(highlight_budget);
+    let old_line =
+        styled_patch_line_with_segments(old, file_path, prefix, old_suffix, do_highlight);
+    let new_line =
+        styled_patch_line_with_segments(new, file_path, prefix, new_suffix, do_highlight);
+    (old_line, new_line)
+}
+
+fn styled_patch_line_with_segments(
+    line: &PatchLine,
+    file_path: &str,
+    prefix: usize,
+    suffix_start: usize,
+    do_highlight: bool,
+) -> Line<'static> {
+    let chars = line.text.chars().collect::<Vec<_>>();
+    let head = chars[..prefix].iter().collect::<String>();
+    let mid = chars[prefix..suffix_start].iter().collect::<String>();
+    let tail = chars[suffix_start..].iter().collect::<String>();
+
+    let lineno = display_lineno(line);
+    let gutter = format!("{lineno:>5}");
+
+    let (gutter_style, base_style, strong_style) = match line.origin {
+        '+' => (
+            Style::default()
+                .fg(Color::Rgb(178, 255, 192))
+                .bg(Color::Rgb(24, 74, 59)),
+            Style::default()
+                .fg(Color::Rgb(147, 255, 173))
+                .bg(Color::Rgb(24, 74, 59)),
+            Style::default()
+                .fg(Color::Rgb(225, 255, 233))
+                .bg(Color::Rgb(24, 74, 59))
+                .add_modifier(Modifier::BOLD),
+        ),
+        '-' => (
+            Style::default()
+                .fg(Color::Rgb(255, 196, 190))
+                .bg(Color::Rgb(78, 42, 47)),
+            Style::default()
+                .fg(Color::Rgb(255, 156, 148))
+                .bg(Color::Rgb(78, 42, 47)),
+            Style::default()
+                .fg(Color::Rgb(255, 222, 217))
+                .bg(Color::Rgb(78, 42, 47))
+                .add_modifier(Modifier::BOLD),
+        ),
+        _ => (
+            Style::default().fg(MUTED),
+            Style::default().fg(TEXT),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+    };
+
+    let mut spans = vec![Span::styled(gutter, gutter_style), Span::raw(" | ")];
+    if do_highlight {
+        spans.extend(highlight_code_spans(&head, file_path, base_style, false));
+        spans.extend(highlight_code_spans(&mid, file_path, strong_style, true));
+        spans.extend(highlight_code_spans(&tail, file_path, base_style, false));
+    } else {
+        spans.push(Span::styled(head, base_style));
+        spans.push(Span::styled(mid, strong_style));
+        spans.push(Span::styled(tail, base_style));
+    }
+    Line::from(spans)
+}
+
+fn current_sticky_label(lines: &[RenderedLine], scroll: usize) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut last = None;
+    let max = scroll.min(lines.len().saturating_sub(1));
+    for line in &lines[..=max] {
+        if let Some(f) = &line.sticky_label {
+            last = Some(f.clone());
+        }
+    }
+    last
+}
+
+fn display_lineno(line: &PatchLine) -> String {
+    let lineno = match line.origin {
+        '-' => line.old_lineno.or(line.new_lineno),
+        '+' => line.new_lineno.or(line.old_lineno),
+        _ => line.new_lineno.or(line.old_lineno),
+    };
+    lineno.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn consume_highlight_budget(highlight_budget: &mut usize) -> bool {
+    if *highlight_budget == 0 {
+        return false;
+    }
+    *highlight_budget -= 1;
+    true
+}
+
+fn full_datetime_label(timestamp: i64) -> String {
+    if let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0) {
+        return utc
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S %:z")
+            .to_string();
+    }
+    "invalid timestamp".to_string()
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
+}
