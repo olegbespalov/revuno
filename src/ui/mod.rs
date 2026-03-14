@@ -47,11 +47,16 @@ fn render_default(frame: &mut Frame<'_>, app: &App) {
 
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(5)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(5),
+        ])
         .split(root[0]);
 
     render_stats(frame, app, left[0]);
-    render_commit_list(frame, app, left[1]);
+    render_search(frame, app, left[1]);
+    render_commit_list(frame, app, left[2]);
 
     let right = Layout::default()
         .direction(Direction::Vertical)
@@ -146,6 +151,34 @@ fn render_stats(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(app.project_stats_line(), Style::default().fg(TEXT)),
     ]);
     let widget = Paragraph::new(text).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(PANEL_BG)),
+    );
+    frame.render_widget(widget, area);
+}
+
+fn render_search(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let query = if app.search_input.is_empty() {
+        "type to search...".to_string()
+    } else {
+        app.search_input.clone()
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            " Search ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(query, Style::default().fg(TEXT)),
+        Span::raw("  "),
+        Span::styled(
+            format!("[{}]", app.commit_counts_label()),
+            Style::default().fg(MUTED),
+        ),
+    ]);
+
+    let widget = Paragraph::new(line).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(BORDER))
@@ -336,12 +369,11 @@ fn render_files(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn render_footer(frame: &mut Frame<'_>, app: &App) {
     let mode = match app.input_mode {
         InputMode::Normal => "NORMAL",
-        InputMode::Search => "SEARCH",
         InputMode::Filter => "FILTER",
     };
 
     let mut text = format!(
-        "[{mode}] / search | f filters | m diff mode | PgUp/PgDn or Ctrl+u/d diff scroll | y copy hash | Enter/Tab expand | ? help | q quit"
+        "[{mode}] type to search | f filters | m diff mode | PgUp/PgDn or Ctrl+u/d diff scroll | y copy hash | Enter/Tab expand | ? help | q quit"
     );
 
     if let Some(msg) = app.status_message.as_deref() {

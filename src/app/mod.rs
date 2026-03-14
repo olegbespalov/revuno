@@ -31,7 +31,6 @@ pub struct BootstrapOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
-    Search,
     Filter,
 }
 
@@ -56,9 +55,9 @@ pub struct App {
     pub status_message: Option<String>,
     pub diff_scroll: usize,
     pub diff_mode: DiffMode,
+    pub search_input: String,
 
     filter: CommitFilter,
-    search_input: String,
     filter_input: String,
 }
 
@@ -144,9 +143,13 @@ impl App {
     }
 
     pub fn commit_list_title(&self) -> String {
+        " Commits ".to_string()
+    }
+
+    pub fn commit_counts_label(&self) -> String {
         let loaded_suffix = if self.has_more_commits { "+" } else { "" };
         format!(
-            " Commits ({}/{}{loaded_suffix}) ",
+            "{}/{}{loaded_suffix}",
             self.filtered_indices.len(),
             self.commits.len()
         )
@@ -171,10 +174,6 @@ impl App {
         self.status_message = None;
         match self.input_mode {
             InputMode::Normal => self.handle_normal(key),
-            InputMode::Search => {
-                self.handle_search(key);
-                Ok(false)
-            }
             InputMode::Filter => {
                 self.handle_filter(key);
                 Ok(false)
@@ -206,6 +205,14 @@ impl App {
             }
             KeyCode::PageDown => self.scroll_diff_down(20),
             KeyCode::PageUp => self.scroll_diff_up(20),
+            KeyCode::Backspace => {
+                self.search_input.pop();
+                self.apply_live_search();
+            }
+            KeyCode::Esc => {
+                self.search_input.clear();
+                self.apply_live_search();
+            }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_diff_down(12)
             }
@@ -214,10 +221,7 @@ impl App {
             }
             KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Enter | KeyCode::Tab => self.expanded = !self.expanded,
-            KeyCode::Char('/') => {
-                self.input_mode = InputMode::Search;
-                self.search_input = self.filter.query.clone().unwrap_or_default();
-            }
+            KeyCode::Char('/') => {}
             KeyCode::Char('f') => {
                 self.input_mode = InputMode::Filter;
                 self.filter_input = filter_to_input(&self.filter);
@@ -246,33 +250,15 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char(c)
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                self.search_input.push(c);
+                self.apply_live_search();
+            }
             _ => {}
         }
         Ok(false)
-    }
-
-    fn handle_search(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => self.input_mode = InputMode::Normal,
-            KeyCode::Enter => {
-                self.filter.query = if self.search_input.trim().is_empty() {
-                    None
-                } else {
-                    Some(self.search_input.trim().to_string())
-                };
-                self.refresh_filtered();
-                self.ensure_selected_details_loaded();
-                self.diff_scroll = 0;
-                self.input_mode = InputMode::Normal;
-            }
-            KeyCode::Backspace => {
-                self.search_input.pop();
-            }
-            KeyCode::Char(c) => self.search_input.push(c),
-            _ => {}
-        }
-
-        self.status_message = Some(format!("search: {}", self.search_input));
     }
 
     fn handle_filter(&mut self, key: KeyEvent) {
@@ -437,6 +423,17 @@ impl App {
         }
 
         Ok(())
+    }
+
+    fn apply_live_search(&mut self) {
+        self.filter.query = if self.search_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.search_input.trim().to_string())
+        };
+        self.refresh_filtered();
+        self.ensure_selected_details_loaded();
+        self.diff_scroll = 0;
     }
 
     fn scroll_diff_down(&mut self, lines: usize) {

@@ -37,7 +37,7 @@ make build-release
 
 - `j` / `Down`: move selection down (`expanded`: scroll diff)
 - `k` / `Up`: move selection up (`expanded`: scroll diff)
-- `/`: fuzzy search (`message`, `hash`, `author`)
+- Type to fuzzy-search (`message`, `hash`, `author`)
 - `f`: open filter bar (`author`, `since`, `until`, `path`, `query`)
 - `Enter` / `Tab`: expand or collapse commit view
 - `m`: toggle diff mode (`unified` / `raw`)
