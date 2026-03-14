@@ -19,6 +19,8 @@ const MUTED: Color = Color::Rgb(148, 181, 190);
 const HASH: Color = Color::Rgb(106, 214, 222);
 const TEXT: Color = Color::Rgb(224, 236, 240);
 const SELECT_BG: Color = Color::Rgb(34, 76, 92);
+const FOOTER_BG: Color = Color::Rgb(150, 197, 212);
+const FOOTER_TEXT: Color = Color::Rgb(5, 18, 24);
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(
@@ -372,14 +374,16 @@ fn render_footer(frame: &mut Frame<'_>, app: &App) {
         InputMode::Filter => "FILTER",
     };
 
-    let mut text = format!(
-        "[{mode}] type to search | f filters | m diff mode | PgUp/PgDn or Ctrl+u/d diff scroll | y copy hash | Enter/Tab expand | ? help | q quit"
-    );
+    let base = match app.input_mode {
+        InputMode::Normal => format!("[{mode}] / search | f filters | ? help | q quit"),
+        InputMode::Filter => format!("[{mode}] type filters | Enter apply | Esc close | ? help"),
+    };
 
-    if let Some(msg) = app.status_message.as_deref() {
-        text.push_str("  |  ");
-        text.push_str(msg);
-    }
+    let text = if let Some(msg) = app.status_message.as_deref() {
+        format!("{base} | {msg}")
+    } else {
+        base
+    };
 
     let area = Rect {
         x: 0,
@@ -388,11 +392,8 @@ fn render_footer(frame: &mut Frame<'_>, app: &App) {
         height: 1,
     };
 
-    let footer = Paragraph::new(text).style(
-        Style::default()
-            .fg(Color::Rgb(5, 18, 24))
-            .bg(Color::Rgb(150, 197, 212)),
-    );
+    let footer = Paragraph::new(truncate_text(&text, area.width as usize))
+        .style(Style::default().fg(FOOTER_TEXT).bg(FOOTER_BG));
 
     frame.render_widget(footer, area);
 }
