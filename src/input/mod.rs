@@ -1,6 +1,7 @@
 pub const HELP_LINES: &[&str] = &[
     "1/2/3/4       Open Review/History/Contributors/Health page",
     "[ / ]         Previous/next page",
+    "p             On Contributors page: cycle period (All/1y/6m/3m)",
     "j / Down      Move down (expanded: diff scroll)",
     "k / Up        Move up (expanded: diff scroll)",
     "Type chars     Live fuzzy search",

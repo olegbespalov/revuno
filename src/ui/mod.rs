@@ -4,10 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    BarChart, Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap,
+};
 
 use self::syntax::highlight_code_spans;
-use crate::app::{App, DiffMode, InputMode, Page};
+use crate::app::{App, ContributorsPeriod, DiffMode, InputMode, Page};
 use crate::input::HELP_LINES;
 use crate::model::{CommitDetails, PatchLine};
 
@@ -58,17 +60,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
                 "Pending: test impact summary",
             ],
         ),
-        Page::Contributors => render_placeholder_page(
-            frame,
-            root[1],
-            "Contributors",
-            "Contribution trends and per-author analytics will live here.",
-            &[
-                "Pending: commits-over-time chart",
-                "Pending: top contributor cards",
-                "Pending: per-author churn breakdown",
-            ],
-        ),
+        Page::Contributors => render_contributors_page(frame, root[1], app),
         Page::Health => render_placeholder_page(
             frame,
             root[1],
@@ -462,6 +454,235 @@ fn render_page_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(tabs, area);
 }
 
+fn render_contributors_page(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if let Some(err) = app.contributors_error() {
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    " Contributors ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "failed to load contributor analytics",
+                    Style::default().fg(TEXT),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                err.to_string(),
+                Style::default().fg(Color::Rgb(255, 156, 148)),
+            )),
+        ];
+        let widget = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Contributors ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(BORDER))
+                    .style(Style::default().bg(PANEL_BG)),
+            )
+            .style(Style::default().fg(TEXT))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(widget, area);
+        return;
+    }
+
+    let Some(snapshot) = app.contributors() else {
+        let widget = Paragraph::new("Loading contributors...")
+            .block(
+                Block::default()
+                    .title(" Contributors ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(BORDER))
+                    .style(Style::default().bg(PANEL_BG)),
+            )
+            .style(Style::default().fg(TEXT));
+        frame.render_widget(widget, area);
+        return;
+    };
+
+    let (from_week, to_week, weekly_totals, offset) =
+        contributors_period_slice(snapshot, app.contributors_period());
+
+    let top = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(20), Constraint::Min(6)])
+        .split(area);
+
+    let overview = sparkline(&weekly_totals, top[0].width.saturating_sub(12) as usize);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                " Contributors ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Contributions per week to current branch, excluding merge commits",
+                Style::default().fg(TEXT),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(
+                "weekly from {} to {} | commits {} | contributors {}",
+                from_week,
+                to_week,
+                snapshot.total_commits,
+                snapshot.contributors.len()
+            ),
+            Style::default().fg(TEXT),
+        )),
+        Line::from(Span::styled(
+            if snapshot.truncated {
+                format!(
+                    "{} weekly buckets | period {} | sampled {} commits (capped for speed)",
+                    weekly_totals.len(),
+                    app.contributors_period().label(),
+                    snapshot.analyzed_commits
+                )
+            } else {
+                format!(
+                    "{} weekly buckets | period {} | analyzed {} commits",
+                    weekly_totals.len(),
+                    app.contributors_period().label(),
+                    snapshot.analyzed_commits
+                )
+            },
+            Style::default().fg(MUTED),
+        )),
+    ];
+
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" Contributors Summary ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .style(Style::default().fg(TEXT))
+        .wrap(Wrap { trim: true });
+    let chart_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(6), Constraint::Min(6)])
+        .split(top[0]);
+    frame.render_widget(widget, chart_chunks[0]);
+
+    let bar_points = compress_for_bars(
+        &weekly_totals,
+        chart_chunks[1].width.saturating_sub(8).max(12) as usize,
+    );
+    let avg = if weekly_totals.is_empty() {
+        0.0
+    } else {
+        weekly_totals.iter().copied().sum::<u32>() as f64 / weekly_totals.len() as f64
+    };
+    let max = weekly_totals.iter().copied().max().unwrap_or(0);
+
+    let mark_positions = major_ticks(bar_points.len());
+    let chart_data = bar_points
+        .iter()
+        .enumerate()
+        .map(|(i, (src_idx, v))| {
+            let label = if mark_positions.contains(&i) {
+                short_week_label(
+                    snapshot
+                        .week_starts
+                        .get(offset + *src_idx)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                )
+            } else {
+                String::new()
+            };
+            (label, *v as u64)
+        })
+        .collect::<Vec<_>>();
+    let chart_data_refs = chart_data
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect::<Vec<_>>();
+    let chart_widget = BarChart::default()
+        .block(
+            Block::default()
+                .title(" Commits Over Time ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL_BG)),
+        )
+        .bar_width(1)
+        .bar_gap(0)
+        .value_style(Style::default().fg(PANEL_BG).bg(PANEL_BG))
+        .label_style(Style::default().fg(MUTED))
+        .bar_style(Style::default().fg(Color::Rgb(95, 219, 214)))
+        .data(&chart_data_refs);
+    let chart_area = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(7), Constraint::Length(2)])
+        .split(chart_chunks[1]);
+    frame.render_widget(chart_widget, chart_area[0]);
+    let overview_widget = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" overview  max {} /w  avg {:.1} /w  ", max, avg),
+            Style::default().fg(MUTED),
+        ),
+        Span::styled(
+            format!("{}  ->  {}", from_week, to_week),
+            Style::default().fg(Color::Rgb(124, 156, 222)),
+        ),
+        Span::styled("  ", Style::default().fg(MUTED)),
+        Span::styled(overview, Style::default().fg(Color::Rgb(124, 156, 222))),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(PANEL_BG)),
+    );
+    frame.render_widget(overview_widget, chart_area[1]);
+
+    let rows = snapshot
+        .contributors
+        .iter()
+        .take(14)
+        .enumerate()
+        .map(|(i, c)| {
+            let trend = sparkline(c.weekly_commits.get(offset..).unwrap_or(&[]), 20);
+            Row::new(vec![
+                Cell::from(format!("#{}", i + 1)),
+                Cell::from(format!("{} <{}>", c.author, truncate_text(&c.email, 18))),
+                Cell::from(format!("{}", c.commits)),
+                Cell::from(Span::styled(trend, Style::default().fg(HASH))),
+            ])
+        })
+        .collect::<Vec<_>>();
+
+    let header = Row::new(vec!["RANK", "AUTHOR", "COMMITS", "TREND"]).style(
+        Style::default()
+            .fg(Color::Rgb(194, 223, 232))
+            .bg(Color::Rgb(16, 59, 70))
+            .add_modifier(Modifier::BOLD),
+    );
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(6),
+            Constraint::Min(24),
+            Constraint::Length(10),
+            Constraint::Min(20),
+        ],
+    )
+    .header(header)
+    .column_spacing(1)
+    .block(
+        Block::default()
+            .title(" Top Contributors ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER))
+            .style(Style::default().bg(PANEL_BG)),
+    );
+    frame.render_widget(table, top[1]);
+}
+
 fn render_placeholder_page(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -521,6 +742,10 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Page::History => format!(
                 "[{mode}] [{}] (b)ranch | (s)earch | (c)opy | f filters | ? help | q quit",
                 app.current_branch_label()
+            ),
+            Page::Contributors => format!(
+                "[{mode}] period {} (p cycle) | 1 review | 2 history | 3 contributors | 4 health | ? help | q quit",
+                app.contributors_period().label()
             ),
             _ => format!(
                 "[{mode}] 1 review | 2 history | 3 contributors | 4 health | ? help | q quit"
@@ -676,6 +901,110 @@ fn truncate_text(input: &str, max: usize) -> String {
     }
     let keep = max.saturating_sub(3);
     input.chars().take(keep).collect::<String>() + "..."
+}
+
+fn sparkline(values: &[u32], width: usize) -> String {
+    if width == 0 || values.is_empty() {
+        return String::new();
+    }
+    let blocks = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let bins = if values.len() <= width {
+        values.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(width);
+        let chunk = values.len() as f64 / width as f64;
+        for i in 0..width {
+            let start = (i as f64 * chunk).floor() as usize;
+            let mut end = ((i as f64 + 1.0) * chunk).floor() as usize;
+            if end <= start {
+                end = (start + 1).min(values.len());
+            }
+            let avg = values[start..end].iter().copied().sum::<u32>() as f64
+                / (end.saturating_sub(start).max(1) as f64);
+            out.push(avg.round() as u32);
+        }
+        out
+    };
+
+    let max = bins.iter().copied().max().unwrap_or(0);
+    if max == 0 {
+        return "·".repeat(bins.len());
+    }
+
+    bins.iter()
+        .map(|v| {
+            let idx = ((*v as f64 / max as f64) * ((blocks.len() - 1) as f64)).round() as usize;
+            blocks[idx.min(blocks.len() - 1)]
+        })
+        .collect()
+}
+
+fn contributors_period_slice(
+    snapshot: &crate::git::ContributorsSnapshot,
+    period: ContributorsPeriod,
+) -> (String, String, Vec<u32>, usize) {
+    if snapshot.weekly_totals.is_empty() || snapshot.week_starts.is_empty() {
+        return ("n/a".to_string(), "n/a".to_string(), Vec::new(), 0);
+    }
+
+    let keep = match period {
+        ContributorsPeriod::All => snapshot.weekly_totals.len(),
+        ContributorsPeriod::OneYear => 52,
+        ContributorsPeriod::SixMonths => 26,
+        ContributorsPeriod::ThreeMonths => 13,
+    };
+    let len = snapshot.weekly_totals.len();
+    let offset = len.saturating_sub(keep.min(len));
+    let totals = snapshot.weekly_totals[offset..].to_vec();
+    let from = snapshot.week_starts[offset].clone();
+    let to = snapshot.week_starts[len - 1].clone();
+    (from, to, totals, offset)
+}
+
+fn compress_for_bars(values: &[u32], target_bars: usize) -> Vec<(usize, u32)> {
+    if values.is_empty() {
+        return vec![];
+    }
+    let target = target_bars.max(1);
+    if values.len() <= target {
+        return values.iter().copied().enumerate().collect();
+    }
+    let chunk = values.len() as f64 / target as f64;
+    let mut out = Vec::with_capacity(target);
+    for i in 0..target {
+        let start = (i as f64 * chunk).floor() as usize;
+        let mut end = ((i as f64 + 1.0) * chunk).floor() as usize;
+        if end <= start {
+            end = (start + 1).min(values.len());
+        }
+        let sum = values[start..end].iter().copied().sum::<u32>() as f64;
+        let avg = sum / (end.saturating_sub(start).max(1) as f64);
+        let center = (start + end.saturating_sub(1)) / 2;
+        out.push((center, avg.round() as u32));
+    }
+    out
+}
+
+fn major_ticks(len: usize) -> Vec<usize> {
+    if len <= 1 {
+        return vec![0];
+    }
+    let points = [0usize, len / 3, (2 * len) / 3, len - 1];
+    let mut out = Vec::new();
+    for p in points {
+        if out.last().copied() != Some(p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn short_week_label(raw: &str) -> String {
+    if raw.len() >= 7 {
+        raw[..7].to_string()
+    } else {
+        raw.to_string()
+    }
 }
 
 struct RenderedLine {

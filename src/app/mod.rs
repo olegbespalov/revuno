@@ -13,7 +13,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::actions;
-use crate::git::{BranchEntry, GitRepo};
+use crate::git::{BranchEntry, ContributorsSnapshot, GitRepo};
 use crate::model::{CommitFilter, CommitItem, filter_to_input, matches_filter, parse_filter_input};
 use crate::ui;
 
@@ -88,6 +88,34 @@ impl Page {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContributorsPeriod {
+    All,
+    OneYear,
+    SixMonths,
+    ThreeMonths,
+}
+
+impl ContributorsPeriod {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContributorsPeriod::All => "All",
+            ContributorsPeriod::OneYear => "1y",
+            ContributorsPeriod::SixMonths => "6m",
+            ContributorsPeriod::ThreeMonths => "3m",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            ContributorsPeriod::All => ContributorsPeriod::OneYear,
+            ContributorsPeriod::OneYear => ContributorsPeriod::SixMonths,
+            ContributorsPeriod::SixMonths => ContributorsPeriod::ThreeMonths,
+            ContributorsPeriod::ThreeMonths => ContributorsPeriod::All,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BranchCandidate {
     pub name: String,
@@ -119,6 +147,9 @@ pub struct App {
     branch_all: Vec<BranchCandidate>,
     branch_matches: Vec<BranchCandidate>,
     branch_selected: usize,
+    contributors: Option<ContributorsSnapshot>,
+    contributors_error: Option<String>,
+    contributors_period: ContributorsPeriod,
 }
 
 impl App {
@@ -158,6 +189,9 @@ impl App {
             branch_all: Vec::new(),
             branch_matches: Vec::new(),
             branch_selected: 0,
+            contributors: None,
+            contributors_error: None,
+            contributors_period: ContributorsPeriod::All,
         };
         app.refresh_filtered();
         app.ensure_selected_details_loaded();
@@ -268,6 +302,18 @@ impl App {
         self.branch_include_remote
     }
 
+    pub fn contributors(&self) -> Option<&ContributorsSnapshot> {
+        self.contributors.as_ref()
+    }
+
+    pub fn contributors_error(&self) -> Option<&str> {
+        self.contributors_error.as_deref()
+    }
+
+    pub fn contributors_period(&self) -> ContributorsPeriod {
+        self.contributors_period
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
         self.status_message = None;
         match self.input_mode {
@@ -289,6 +335,13 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => return Ok(true),
                 KeyCode::Char('?') => self.show_help = !self.show_help,
+                KeyCode::Char('p') if self.current_page == Page::Contributors => {
+                    self.contributors_period = self.contributors_period.next();
+                    self.status_message = Some(format!(
+                        "Contributors period: {}",
+                        self.contributors_period.label()
+                    ));
+                }
                 _ => {}
             }
             return Ok(false);
@@ -412,6 +465,9 @@ impl App {
         self.current_page = page;
         self.input_mode = InputMode::Normal;
         self.show_help = false;
+        if page == Page::Contributors {
+            self.ensure_contributors_loaded();
+        }
         self.status_message = Some(format!("Page: {}", page.label()));
     }
 
@@ -744,10 +800,22 @@ impl App {
         self.diff_scroll = 0;
         self.refresh_filtered();
         self.ensure_selected_details_loaded();
+        self.contributors = None;
+        self.contributors_error = None;
         if self.commits.is_empty() {
             self.status_message = Some("No commits found in repository".to_string());
         }
         Ok(())
+    }
+
+    fn ensure_contributors_loaded(&mut self) {
+        if self.contributors.is_some() || self.contributors_error.is_some() {
+            return;
+        }
+        match self.repo.load_contributors_snapshot(self.branch.as_deref()) {
+            Ok(snapshot) => self.contributors = Some(snapshot),
+            Err(err) => self.contributors_error = Some(err.to_string()),
+        }
     }
 
     fn apply_live_search(&mut self) {

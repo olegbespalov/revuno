@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::{Datelike, Duration, NaiveDate};
 use git2::{BranchType, DiffFormat, Oid, Repository, Sort, build::CheckoutBuilder};
 
 use crate::model::{ChangedFile, CommitDetails, CommitItem, PatchFile, PatchLine};
@@ -15,6 +16,24 @@ pub struct GitRepo {
 pub struct BranchEntry {
     pub name: String,
     pub is_remote: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ContributorActivity {
+    pub author: String,
+    pub email: String,
+    pub commits: usize,
+    pub weekly_commits: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ContributorsSnapshot {
+    pub week_starts: Vec<String>,
+    pub weekly_totals: Vec<u32>,
+    pub contributors: Vec<ContributorActivity>,
+    pub total_commits: usize,
+    pub analyzed_commits: usize,
+    pub truncated: bool,
 }
 
 impl GitRepo {
@@ -179,6 +198,122 @@ impl GitRepo {
         Ok(local_name)
     }
 
+    pub fn load_contributors_snapshot(&self, branch: Option<&str>) -> Result<ContributorsSnapshot> {
+        const MAX_ANALYZED_COMMITS: usize = 15_000;
+
+        let mut walk = self.repo.revwalk().context("Failed to create revwalk")?;
+        walk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
+
+        if let Some(branch_name) = branch {
+            let b = self
+                .repo
+                .find_branch(branch_name, BranchType::Local)
+                .with_context(|| format!("Branch not found: {branch_name}"))?;
+            let target = b
+                .into_reference()
+                .target()
+                .with_context(|| format!("Branch has no target: {branch_name}"))?;
+            walk.push(target)?;
+        } else {
+            walk.push_head().context("Failed to read HEAD")?;
+        }
+
+        #[derive(Default)]
+        struct Acc {
+            author: String,
+            email: String,
+            commits: usize,
+            weekly: HashMap<NaiveDate, u32>,
+        }
+
+        let mut global_weekly: HashMap<NaiveDate, u32> = HashMap::new();
+        let mut by_author: HashMap<String, Acc> = HashMap::new();
+        let mut min_week: Option<NaiveDate> = None;
+        let mut max_week: Option<NaiveDate> = None;
+        let mut total_commits = 0usize;
+        let mut analyzed_commits = 0usize;
+        let mut truncated = false;
+
+        for oid in walk {
+            if analyzed_commits >= MAX_ANALYZED_COMMITS {
+                truncated = true;
+                break;
+            }
+            let commit = self.repo.find_commit(oid?)?;
+            if commit.parent_count() > 1 {
+                continue;
+            }
+            analyzed_commits += 1;
+
+            let Some(week_start) = week_start_utc(commit.time().seconds()) else {
+                continue;
+            };
+            min_week = Some(min_week.map_or(week_start, |d| d.min(week_start)));
+            max_week = Some(max_week.map_or(week_start, |d| d.max(week_start)));
+            *global_weekly.entry(week_start).or_insert(0) += 1;
+            total_commits += 1;
+
+            let author_sig = commit.author();
+            let author = author_sig.name().unwrap_or("unknown").to_string();
+            let email = author_sig.email().unwrap_or("unknown").to_string();
+            let key = format!("{author}<{email}>");
+            let acc = by_author.entry(key).or_insert_with(|| Acc {
+                author: author.clone(),
+                email: email.clone(),
+                ..Acc::default()
+            });
+            acc.commits += 1;
+            *acc.weekly.entry(week_start).or_insert(0) += 1;
+        }
+
+        let (Some(start), Some(end)) = (min_week, max_week) else {
+            return Ok(ContributorsSnapshot::default());
+        };
+
+        let mut axis = Vec::new();
+        let mut at = start;
+        while at <= end {
+            axis.push(at);
+            at += Duration::days(7);
+        }
+
+        let week_starts = axis
+            .iter()
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .collect::<Vec<_>>();
+        let weekly_totals = axis
+            .iter()
+            .map(|d| *global_weekly.get(d).unwrap_or(&0))
+            .collect::<Vec<_>>();
+
+        let mut contributors = by_author
+            .into_values()
+            .map(|acc| ContributorActivity {
+                author: acc.author,
+                email: acc.email,
+                commits: acc.commits,
+                weekly_commits: axis
+                    .iter()
+                    .map(|d| *acc.weekly.get(d).unwrap_or(&0))
+                    .collect::<Vec<_>>(),
+            })
+            .collect::<Vec<_>>();
+        contributors.sort_by(|a, b| {
+            b.commits
+                .cmp(&a.commits)
+                .then_with(|| a.author.cmp(&b.author))
+        });
+
+        Ok(ContributorsSnapshot {
+            week_starts,
+            weekly_totals,
+            contributors,
+            total_commits,
+            analyzed_commits,
+            truncated,
+        })
+    }
+
     pub fn load_commit_details(&self, hash: &str) -> Result<CommitDetails> {
         const PATCH_LINE_LIMIT: usize = 1400;
 
@@ -333,4 +468,11 @@ fn relative_time(timestamp: i64) -> String {
         2_592_001..=31_536_000 => format!("{}mo ago", delta / 2_592_000),
         _ => format!("{}y ago", delta / 31_536_000),
     }
+}
+
+fn week_start_utc(timestamp: i64) -> Option<NaiveDate> {
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0)?;
+    let date = dt.date_naive();
+    let weekday = date.weekday().num_days_from_monday() as i64;
+    Some(date - Duration::days(weekday))
 }
