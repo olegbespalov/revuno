@@ -85,10 +85,10 @@ impl GitRepo {
             let oid = oid_result?;
             let commit = self.repo.find_commit(oid)?;
 
-            if let Some(f) = filter {
-                if !self.matches_filter_at_load(&commit, f)? {
-                    continue;
-                }
+            if let Some(f) = filter
+                && !self.matches_filter_at_load(&commit, f)?
+            {
+                continue;
             }
 
             if skipped < skip {
@@ -145,11 +145,11 @@ impl GitRepo {
             let mut matched = false;
             diff.foreach(
                 &mut |delta, _| {
-                    if let Some(path) = pick_delta_path(&delta) {
-                        if path.to_lowercase().contains(path_filter) {
-                            matched = true;
-                            return false; // stop iteration
-                        }
+                    if let Some(path) = pick_delta_path(&delta)
+                        && path.to_lowercase().contains(path_filter)
+                    {
+                        matched = true;
+                        return false; // stop iteration
                     }
                     true
                 },

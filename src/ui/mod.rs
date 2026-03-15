@@ -1256,12 +1256,12 @@ fn styled_patch_line(
     };
 
     let mut spans = vec![Span::styled(gutter, gutter_style), Span::raw(" | ")];
-    
+
     if consume_highlight_budget(highlight_budget) {
-        let highlighted = line.highlighted.get_or_init(|| {
-            highlight_code_spans(&line.text, file_path, Style::default(), false)
-        });
-        
+        let highlighted = line
+            .highlighted
+            .get_or_init(|| highlight_code_spans(&line.text, file_path, Style::default(), false));
+
         // Apply background and other styles from code_style to cached spans
         for span in highlighted {
             let mut s = span.clone();

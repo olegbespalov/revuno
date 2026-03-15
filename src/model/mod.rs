@@ -120,14 +120,13 @@ pub fn matches_filter(item: &CommitItem, filter: &CommitFilter) -> bool {
 
     if let Some(path) = filter.path.as_deref() {
         let path = path.to_lowercase();
-        if let Some(details) = item.details.as_ref() {
-            if !details
+        if let Some(details) = item.details.as_ref()
+            && !details
                 .files
                 .iter()
                 .any(|f| f.path.to_lowercase().contains(&path))
-            {
-                return false;
-            }
+        {
+            return false;
         }
         // If details are not loaded, we assume it matches if it's in the list
         // (because we now filter at load time from Git).
