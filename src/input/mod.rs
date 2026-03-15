@@ -4,7 +4,7 @@ pub const HELP_LINES: &[&str] = &[
     "p             On Contributors page: cycle period (All/1y/6m/3m)",
     "j / Down      Move down (expanded: diff scroll)",
     "k / Up        Move up (expanded: diff scroll)",
-    "Type chars     Live fuzzy search",
+    "/ or s         Enter fuzzy search",
     "b             Branch switcher (fuzzy filter + Enter checkout)",
     "r             In branch switcher: toggle remote branches",
     "f             Filter bar (author/since/until/path/query)",

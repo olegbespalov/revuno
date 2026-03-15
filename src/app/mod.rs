@@ -31,6 +31,7 @@ pub struct BootstrapOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
+    Search,
     Filter,
     BranchSelect,
 }
@@ -161,7 +162,12 @@ impl App {
         } else {
             repo.current_branch()?
         };
-        let mut commits = repo.load_commits(branch.as_deref(), 0, INITIAL_HISTORY_WINDOW, Some(&opts.filter))?;
+        let mut commits = repo.load_commits(
+            branch.as_deref(),
+            0,
+            INITIAL_HISTORY_WINDOW,
+            Some(&opts.filter),
+        )?;
         let has_more_commits = commits.len() == INITIAL_HISTORY_WINDOW;
         let next_skip = commits.len();
         commits.shrink_to_fit();
@@ -321,6 +327,10 @@ impl App {
         self.status_message = None;
         match self.input_mode {
             InputMode::Normal => self.handle_normal(key),
+            InputMode::Search => {
+                self.handle_search(key);
+                Ok(false)
+            }
             InputMode::Filter => {
                 self.handle_filter(key);
                 Ok(false)
@@ -373,14 +383,6 @@ impl App {
             }
             KeyCode::PageDown => self.scroll_diff_down(20),
             KeyCode::PageUp => self.scroll_diff_up(20),
-            KeyCode::Backspace => {
-                self.search_input.pop();
-                self.apply_live_search();
-            }
-            KeyCode::Esc => {
-                self.search_input.clear();
-                self.apply_live_search();
-            }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_diff_down(12)
             }
@@ -389,7 +391,9 @@ impl App {
             }
             KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Enter | KeyCode::Tab => self.expanded = !self.expanded,
-            KeyCode::Char('/') => {}
+            KeyCode::Char('/') | KeyCode::Char('s') => {
+                self.input_mode = InputMode::Search;
+            }
             KeyCode::Char('f') => {
                 self.input_mode = InputMode::Filter;
                 self.filter_input = filter_to_input(&self.filter);
@@ -433,6 +437,18 @@ impl App {
                     }
                 }
             }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn handle_search(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => self.input_mode = InputMode::Normal,
+            KeyCode::Backspace => {
+                self.search_input.pop();
+                self.apply_live_search();
+            }
             KeyCode::Char(c)
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
@@ -441,7 +457,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(false)
     }
 
     fn try_switch_page(&mut self, key: KeyEvent) -> bool {
@@ -634,9 +649,12 @@ impl App {
             return Ok(());
         }
 
-        let next =
-            self.repo
-                .load_commits(self.branch.as_deref(), self.next_skip, HISTORY_BATCH_SIZE, Some(&self.filter))?;
+        let next = self.repo.load_commits(
+            self.branch.as_deref(),
+            self.next_skip,
+            HISTORY_BATCH_SIZE,
+            Some(&self.filter),
+        )?;
         if next.is_empty() {
             self.has_more_commits = false;
             return Ok(());
@@ -750,9 +768,12 @@ impl App {
     }
 
     fn reload_commits_for_current_branch(&mut self) -> Result<()> {
-        let mut commits =
-            self.repo
-                .load_commits(self.branch.as_deref(), 0, INITIAL_HISTORY_WINDOW, Some(&self.filter))?;
+        let mut commits = self.repo.load_commits(
+            self.branch.as_deref(),
+            0,
+            INITIAL_HISTORY_WINDOW,
+            Some(&self.filter),
+        )?;
         self.has_more_commits = commits.len() == INITIAL_HISTORY_WINDOW;
         self.next_skip = commits.len();
         commits.shrink_to_fit();

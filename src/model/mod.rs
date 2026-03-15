@@ -129,7 +129,7 @@ pub fn matches_filter(item: &CommitItem, filter: &CommitFilter) -> bool {
                 return false;
             }
         }
-        // If details are not loaded, we assume it matches if it's in the list 
+        // If details are not loaded, we assume it matches if it's in the list
         // (because we now filter at load time from Git).
     }
 

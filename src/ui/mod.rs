@@ -218,7 +218,11 @@ fn render_stats(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn render_search(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let query = if app.search_input.is_empty() {
-        "type to search...".to_string()
+        if app.input_mode == InputMode::Search {
+            "type to search...".to_string()
+        } else {
+            "press / or s to search...".to_string()
+        }
     } else {
         app.search_input.clone()
     };
@@ -247,16 +251,7 @@ fn render_search(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn render_details(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let lines = if let Some(commit) = app.selected_commit() {
         let full_dt = full_datetime_label(commit.timestamp);
-        let change_stats = match &commit.details {
-            Some(details) => format!(
-                "{} files | +{} -{}",
-                details.patch_files.len().max(details.files.len()),
-                details.insertions,
-                details.deletions
-            ),
-            None if commit.details_error.is_some() => "changes unavailable".to_string(),
-            None => "changes loading...".to_string(),
-        };
+        let relative_date = verbose_relative_age_label(&commit.relative_date);
 
         let mut lines = vec![
             Line::from(vec![
@@ -291,16 +286,18 @@ fn render_details(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 ),
                 Span::raw(" "),
                 Span::styled(
+                    format!(" {} ", relative_date),
+                    Style::default().fg(Color::Rgb(20, 30, 35)).bg(MUTED),
+                ),
+                Span::raw(" "),
+                Span::styled(full_dt, Style::default().fg(TEXT)),
+                Span::raw(" "),
+                Span::styled(
                     format!(" {} ", commit.author),
                     Style::default()
                         .fg(Color::Rgb(31, 21, 0))
                         .bg(ACCENT)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    format!(" {} ", commit.relative_date),
-                    Style::default().fg(Color::Rgb(20, 30, 35)).bg(MUTED),
                 ),
                 Span::raw(" "),
                 Span::styled(
@@ -313,14 +310,35 @@ fn render_details(frame: &mut Frame<'_>, app: &App, area: Rect) {
                         .fg(Color::Rgb(15, 36, 43))
                         .bg(Color::Rgb(110, 172, 192)),
                 ),
-            ]),
-            Line::from(vec![
-                Span::styled("Date  ", Style::default().fg(MUTED)),
-                Span::styled(full_dt, Style::default().fg(TEXT)),
-            ]),
-            Line::from(vec![
-                Span::styled("Diff  ", Style::default().fg(MUTED)),
-                Span::styled(change_stats, Style::default().fg(TEXT)),
+                Span::raw(" "),
+                Span::styled(" ", Style::default().fg(TEXT)),
+                match &commit.details {
+                    Some(details) => Span::styled(
+                        format!(
+                            "{} files, ",
+                            details.patch_files.len().max(details.files.len())
+                        ),
+                        Style::default().fg(TEXT),
+                    ),
+                    None if commit.details_error.is_some() => {
+                        Span::styled("changes unavailable", Style::default().fg(MUTED))
+                    }
+                    None => Span::styled("changes loading...", Style::default().fg(MUTED)),
+                },
+                match &commit.details {
+                    Some(details) => Span::styled(
+                        format!("+{}", details.insertions),
+                        Style::default().fg(Color::Rgb(92, 214, 141)),
+                    ),
+                    _ => Span::raw(""),
+                },
+                match &commit.details {
+                    Some(details) => Span::styled(
+                        format!(" -{}", details.deletions),
+                        Style::default().fg(Color::Rgb(244, 123, 124)),
+                    ),
+                    _ => Span::raw(""),
+                },
             ]),
             Line::from(vec![Span::styled(
                 "Body  ",
@@ -744,6 +762,7 @@ fn render_placeholder_page(
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mode = match app.input_mode {
         InputMode::Normal => "NORMAL",
+        InputMode::Search => "SEARCH",
         InputMode::Filter => "FILTER",
         InputMode::BranchSelect => "BRANCH",
     };
@@ -762,6 +781,9 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 "[{mode}] 1 review | 2 history | 3 contributors | 4 health | ? help | q quit"
             ),
         },
+        InputMode::Search => {
+            format!("[{mode}] type query | Enter/Esc close | Backspace delete | ? help")
+        }
         InputMode::Filter => format!("[{mode}] type filters | Enter apply | Esc close | ? help"),
         InputMode::BranchSelect => {
             format!(
@@ -1386,6 +1408,77 @@ fn full_datetime_label(timestamp: i64) -> String {
             .to_string();
     }
     "invalid timestamp".to_string()
+}
+
+fn verbose_relative_age_label(relative_date: &str) -> String {
+    let mut parts = relative_date.split_whitespace();
+    let Some(compact) = parts.next() else {
+        return relative_date.to_string();
+    };
+    if parts.next() != Some("ago") {
+        return relative_date.to_string();
+    }
+
+    let unit = compact.chars().last();
+    let count = compact
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .parse::<u64>()
+        .ok();
+
+    let Some(count) = count else {
+        return relative_date.to_string();
+    };
+    let Some(unit) = unit else {
+        return relative_date.to_string();
+    };
+
+    let label = match unit {
+        's' => {
+            if count == 1 {
+                "second"
+            } else {
+                "seconds"
+            }
+        }
+        'm' => {
+            if count == 1 {
+                "minute"
+            } else {
+                "minutes"
+            }
+        }
+        'h' => {
+            if count == 1 {
+                "hour"
+            } else {
+                "hours"
+            }
+        }
+        'd' => {
+            if count == 1 {
+                "day"
+            } else {
+                "days"
+            }
+        }
+        'o' => {
+            if count == 1 {
+                "month"
+            } else {
+                "months"
+            }
+        }
+        'y' => {
+            if count == 1 {
+                "year"
+            } else {
+                "years"
+            }
+        }
+        _ => return relative_date.to_string(),
+    };
+
+    format!("{count} {label} ago")
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

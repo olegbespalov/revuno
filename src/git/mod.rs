@@ -66,7 +66,10 @@ impl GitRepo {
 
         if let Some(branch_name) = branch {
             if let Ok(b) = self.repo.find_branch(branch_name, BranchType::Local) {
-                let target = b.into_reference().target().context("Branch has no target")?;
+                let target = b
+                    .into_reference()
+                    .target()
+                    .context("Branch has no target")?;
                 walk.push(target)?;
             } else {
                 walk.push_head().ok();
