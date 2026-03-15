@@ -1,6 +1,8 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::Utc;
+use ratatui::text::Span;
 
 #[derive(Debug, Clone, Default)]
 pub struct CommitFilter {
@@ -31,6 +33,7 @@ pub struct PatchLine {
     pub new_lineno: Option<u32>,
     pub origin: char,
     pub text: String,
+    pub highlighted: OnceLock<Vec<Span<'static>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,16 +120,17 @@ pub fn matches_filter(item: &CommitItem, filter: &CommitFilter) -> bool {
 
     if let Some(path) = filter.path.as_deref() {
         let path = path.to_lowercase();
-        let Some(details) = item.details.as_ref() else {
-            return false;
-        };
-        if !details
-            .files
-            .iter()
-            .any(|f| f.path.to_lowercase().contains(&path))
-        {
-            return false;
+        if let Some(details) = item.details.as_ref() {
+            if !details
+                .files
+                .iter()
+                .any(|f| f.path.to_lowercase().contains(&path))
+            {
+                return false;
+            }
         }
+        // If details are not loaded, we assume it matches if it's in the list 
+        // (because we now filter at load time from Git).
     }
 
     if let Some(query) = filter.query.as_deref() {
@@ -160,35 +164,30 @@ pub fn matches_filter(item: &CommitItem, filter: &CommitFilter) -> bool {
 }
 
 fn fuzzy_match_score(haystack: &str, needle: &str) -> Option<i64> {
-    let needle = needle.trim().to_lowercase();
     if needle.is_empty() {
         return Some(0);
     }
 
+    let needle_lower = needle.to_lowercase();
+    let haystack_lower = haystack.to_lowercase();
     let mut score = 0_i64;
     let mut consecutive_bonus = 0_i64;
-    let mut pos = 0_usize;
-    let chars: Vec<char> = haystack.to_lowercase().chars().collect();
+    let mut last_match_idx = 0;
 
-    for q in needle.chars() {
-        let mut found_at = None;
-        for (i, c) in chars.iter().enumerate().skip(pos) {
-            if *c == q {
-                found_at = Some(i);
-                break;
+    for q in needle_lower.chars() {
+        if let Some(i) = haystack_lower[last_match_idx..].find(q) {
+            let actual_idx = last_match_idx + i;
+            if actual_idx == last_match_idx {
+                consecutive_bonus += 4;
+            } else {
+                consecutive_bonus = 0;
             }
-        }
-
-        let i = found_at?;
-        if i == pos {
-            consecutive_bonus += 4;
+            score += 10 + consecutive_bonus;
+            score -= actual_idx as i64;
+            last_match_idx = actual_idx + q.len_utf8();
         } else {
-            consecutive_bonus = 0;
+            return None;
         }
-
-        score += 10 + consecutive_bonus;
-        score -= i as i64;
-        pos = i + 1;
     }
 
     Some(score)

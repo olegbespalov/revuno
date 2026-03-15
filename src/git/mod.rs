@@ -58,41 +58,111 @@ impl GitRepo {
         branch: Option<&str>,
         skip: usize,
         limit: usize,
+        filter: Option<&crate::model::CommitFilter>,
     ) -> Result<Vec<CommitItem>> {
         let refs_map = self.reference_map()?;
         let mut walk = self.repo.revwalk().context("Failed to create revwalk")?;
         walk.set_sorting(Sort::TIME | Sort::TOPOLOGICAL)?;
 
         if let Some(branch_name) = branch {
-            let b = self
-                .repo
-                .find_branch(branch_name, BranchType::Local)
-                .with_context(|| format!("Branch not found: {branch_name}"))?;
-            let target = b
-                .into_reference()
-                .target()
-                .with_context(|| format!("Branch has no target: {branch_name}"))?;
-            walk.push(target)?;
+            if let Ok(b) = self.repo.find_branch(branch_name, BranchType::Local) {
+                let target = b.into_reference().target().context("Branch has no target")?;
+                walk.push(target)?;
+            } else {
+                walk.push_head().ok();
+            }
         } else {
-            walk.push_head().context("Failed to read HEAD")?;
+            walk.push_head().ok();
         }
 
         let mut out = Vec::with_capacity(limit);
-        for (idx, oid_result) in walk.enumerate() {
-            if idx < skip {
-                continue;
-            }
-            if out.len() >= limit {
-                break;
-            }
+        let mut skipped = 0;
+
+        for oid_result in walk {
             let oid = oid_result?;
             let commit = self.repo.find_commit(oid)?;
+
+            if let Some(f) = filter {
+                if !self.matches_filter_at_load(&commit, f)? {
+                    continue;
+                }
+            }
+
+            if skipped < skip {
+                skipped += 1;
+                continue;
+            }
+
             out.push(
                 self.to_commit_summary(&commit, refs_map.get(&oid).cloned().unwrap_or_default()),
             );
+
+            if out.len() >= limit {
+                break;
+            }
         }
 
         Ok(out)
+    }
+
+    fn matches_filter_at_load(
+        &self,
+        commit: &git2::Commit<'_>,
+        filter: &crate::model::CommitFilter,
+    ) -> Result<bool> {
+        if let Some(author) = filter.author.as_deref() {
+            let author = author.to_lowercase();
+            let sig = commit.author();
+            let name = sig.name().unwrap_or_default().to_lowercase();
+            let email = sig.email().unwrap_or_default().to_lowercase();
+            if !name.contains(&author) && !email.contains(&author) {
+                return Ok(false);
+            }
+        }
+
+        if let Some(query) = filter.query.as_deref() {
+            let query = query.to_lowercase();
+            let summary = commit.summary().unwrap_or_default().to_lowercase();
+            if !summary.contains(&query) {
+                return Ok(false);
+            }
+        }
+
+        if let Some(path_filter) = filter.path.as_deref() {
+            let tree = commit.tree()?;
+            let parent_tree = if commit.parent_count() > 0 {
+                Some(commit.parent(0)?.tree()?)
+            } else {
+                None
+            };
+            let diff = self
+                .repo
+                .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+
+            let mut matched = false;
+            diff.foreach(
+                &mut |delta, _| {
+                    if let Some(path) = pick_delta_path(&delta) {
+                        if path.to_lowercase().contains(path_filter) {
+                            matched = true;
+                            return false; // stop iteration
+                        }
+                    }
+                    true
+                },
+                None,
+                None,
+                None,
+            )?;
+            if !matched {
+                return Ok(false);
+            }
+        }
+
+        // since/until are handled in the model/app layer for simplicity of parsing,
+        // but could be added here too.
+
+        Ok(true)
     }
 
     pub fn current_branch(&self) -> Result<Option<String>> {
@@ -384,6 +454,7 @@ impl GitRepo {
                     new_lineno: line.new_lineno(),
                     origin,
                     text,
+                    highlighted: Default::default(),
                 });
             }
             patch_line_count += 1;
@@ -436,6 +507,17 @@ impl GitRepo {
             }
         }
         Ok(out)
+    }
+
+    pub fn load_oldest_commit_timestamp(&self) -> Result<Option<i64>> {
+        let mut walk = self.repo.revwalk().context("Failed to create revwalk")?;
+        walk.set_sorting(Sort::TIME | Sort::REVERSE)?;
+        walk.push_head().ok();
+        if let Some(oid) = walk.next() {
+            let commit = self.repo.find_commit(oid?)?;
+            return Ok(Some(commit.time().seconds()));
+        }
+        Ok(None)
     }
 }
 

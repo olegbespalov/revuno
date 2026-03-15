@@ -125,11 +125,22 @@ fn render_expanded(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn render_commit_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let summary_width = area.width.saturating_sub(42) as usize;
+    let header_height = 1;
+    let border_height = 2;
+    let visible_rows = area.height.saturating_sub(header_height + border_height) as usize;
+
+    let start = app.selected.saturating_sub(visible_rows / 2);
+    let end = (start + visible_rows).min(app.filtered_indices.len());
+    let start = end.saturating_sub(visible_rows);
+
     let rows = app
         .filtered_indices
         .iter()
-        .map(|idx| {
-            let c = &app.commits[*idx];
+        .enumerate()
+        .skip(start)
+        .take(visible_rows)
+        .map(|(_idx_in_filtered, &idx_in_commits)| {
+            let c = &app.commits[idx_in_commits];
             let summary = truncate_text(&c.summary, summary_width.max(12));
             let author = truncate_text(&c.author, 16);
             Row::new(vec![
@@ -148,8 +159,8 @@ fn render_commit_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .collect::<Vec<_>>();
 
     let mut state = TableState::default();
-    if !rows.is_empty() {
-        state.select(Some(app.selected.min(rows.len().saturating_sub(1))));
+    if !app.filtered_indices.is_empty() {
+        state.select(Some(app.selected.saturating_sub(start)));
     }
 
     let header = Row::new(vec!["HASH", "SUMMARY", "AUTHOR", "AGE"]).style(
@@ -1223,10 +1234,18 @@ fn styled_patch_line(
     };
 
     let mut spans = vec![Span::styled(gutter, gutter_style), Span::raw(" | ")];
+    
     if consume_highlight_budget(highlight_budget) {
-        spans.extend(highlight_code_spans(
-            &line.text, file_path, code_style, false,
-        ));
+        let highlighted = line.highlighted.get_or_init(|| {
+            highlight_code_spans(&line.text, file_path, Style::default(), false)
+        });
+        
+        // Apply background and other styles from code_style to cached spans
+        for span in highlighted {
+            let mut s = span.clone();
+            s.style = s.style.patch(code_style);
+            spans.push(s);
+        }
     } else {
         spans.push(Span::styled(line.text.clone(), code_style));
     }

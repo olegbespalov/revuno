@@ -150,6 +150,7 @@ pub struct App {
     contributors: Option<ContributorsSnapshot>,
     contributors_error: Option<String>,
     contributors_period: ContributorsPeriod,
+    project_age_ts: Option<i64>,
 }
 
 impl App {
@@ -160,10 +161,11 @@ impl App {
         } else {
             repo.current_branch()?
         };
-        let mut commits = repo.load_commits(branch.as_deref(), 0, INITIAL_HISTORY_WINDOW)?;
+        let mut commits = repo.load_commits(branch.as_deref(), 0, INITIAL_HISTORY_WINDOW, Some(&opts.filter))?;
         let has_more_commits = commits.len() == INITIAL_HISTORY_WINDOW;
         let next_skip = commits.len();
         commits.shrink_to_fit();
+        let project_age_ts = repo.load_oldest_commit_timestamp().unwrap_or(None);
 
         let mut app = Self {
             repo_display: repo.workdir.display().to_string(),
@@ -192,6 +194,7 @@ impl App {
             contributors: None,
             contributors_error: None,
             contributors_period: ContributorsPeriod::All,
+            project_age_ts,
         };
         app.refresh_filtered();
         app.ensure_selected_details_loaded();
@@ -480,9 +483,9 @@ impl App {
                     next.query = self.filter.query.clone();
                 }
                 self.filter = next;
-                self.refresh_filtered();
-                self.ensure_selected_details_loaded();
-                self.diff_scroll = 0;
+                if let Err(err) = self.reload_commits_for_current_branch() {
+                    self.status_message = Some(format!("Filter failed: {err}"));
+                }
                 self.input_mode = InputMode::Normal;
             }
             KeyCode::Backspace => {
@@ -556,16 +559,6 @@ impl App {
     }
 
     fn refresh_filtered(&mut self) {
-        if self.filter.query.is_some()
-            && let Err(err) = self.ensure_all_commit_summaries_loaded()
-        {
-            self.status_message = Some(format!("search load failed: {err}"));
-        }
-
-        if self.filter.path.is_some() {
-            self.ensure_all_details_loaded();
-        }
-
         self.filtered_indices = self
             .commits
             .iter()
@@ -575,7 +568,9 @@ impl App {
 
         if self.filtered_indices.is_empty() {
             self.selected = 0;
-            self.status_message = Some("No commits match current filters".to_string());
+            if !self.commits.is_empty() {
+                self.status_message = Some("No commits match current filters".to_string());
+            }
         } else if self.selected >= self.filtered_indices.len() {
             self.selected = self.filtered_indices.len() - 1;
         }
@@ -587,12 +582,6 @@ impl App {
             return;
         };
         self.ensure_details_for_index(commit_idx);
-    }
-
-    fn ensure_all_details_loaded(&mut self) {
-        for idx in 0..self.commits.len() {
-            self.ensure_details_for_index(idx);
-        }
     }
 
     fn ensure_details_for_index(&mut self, idx: usize) {
@@ -647,7 +636,7 @@ impl App {
 
         let next =
             self.repo
-                .load_commits(self.branch.as_deref(), self.next_skip, HISTORY_BATCH_SIZE)?;
+                .load_commits(self.branch.as_deref(), self.next_skip, HISTORY_BATCH_SIZE, Some(&self.filter))?;
         if next.is_empty() {
             self.has_more_commits = false;
             return Ok(());
@@ -666,32 +655,6 @@ impl App {
             self.commits.len()
         ));
         self.clamp_diff_scroll();
-        Ok(())
-    }
-
-    fn ensure_all_commit_summaries_loaded(&mut self) -> Result<()> {
-        if !self.has_more_commits {
-            return Ok(());
-        }
-
-        loop {
-            let next = self.repo.load_commits(
-                self.branch.as_deref(),
-                self.next_skip,
-                HISTORY_BATCH_SIZE,
-            )?;
-            if next.is_empty() {
-                self.has_more_commits = false;
-                break;
-            }
-
-            self.next_skip += next.len();
-            if next.len() < HISTORY_BATCH_SIZE {
-                self.has_more_commits = false;
-            }
-            self.commits.extend(next);
-        }
-
         Ok(())
     }
 
@@ -789,7 +752,7 @@ impl App {
     fn reload_commits_for_current_branch(&mut self) -> Result<()> {
         let mut commits =
             self.repo
-                .load_commits(self.branch.as_deref(), 0, INITIAL_HISTORY_WINDOW)?;
+                .load_commits(self.branch.as_deref(), 0, INITIAL_HISTORY_WINDOW, Some(&self.filter))?;
         self.has_more_commits = commits.len() == INITIAL_HISTORY_WINDOW;
         self.next_skip = commits.len();
         commits.shrink_to_fit();
@@ -857,7 +820,7 @@ impl App {
     }
 
     fn project_age_label(&self) -> String {
-        let Some(oldest_ts) = self.commits.iter().map(|c| c.timestamp).min() else {
+        let Some(oldest_ts) = self.project_age_ts else {
             return "n/a".to_string();
         };
         let now = chrono::Utc::now().timestamp();
